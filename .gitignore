@@ -1,0 +1,18 @@
+# Build outputs and release artifacts
+build/
+dist/
+
+# Local configuration, secrets and logs
+*.keys
+agent7xp.ini
+*.log
+logs/
+
+# Python helpers
+__pycache__/
+*.pyc
+
+# OS/editor noise
+Thumbs.db
+Desktop.ini
+*.tmp
