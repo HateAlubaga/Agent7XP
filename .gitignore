@@ -1,9 +1,16 @@
 # Build outputs and release artifacts
-build/
+build/*
 dist/
+# Build/test scripts and resources are source: keep them tracked.
+!build/build.ps1
+!build/run_tests.ps1
 
 # Local configuration, secrets and logs
 *.keys
+*.keys.*
+.env
+.env.*
+health_report.txt
 agent7xp.ini
 *.log
 logs/

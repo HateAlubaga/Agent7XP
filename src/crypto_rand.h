@@ -2,7 +2,9 @@
  *
  * mbedTLS 3.6 по умолчанию использует BCryptGenRandom (только Vista+), поэтому
  * платформенный источник энтропии отключён (MBEDTLS_NO_PLATFORM_ENTROPY), а мы
- * подключаем свой: CryptGenRandom (advapi32, есть ещё в Windows 95). */
+ * подключаем свой: CryptGenRandom (advapi32, есть ещё в Windows 95).
+ * При отказе обоих системных источников генерация завершается ошибкой:
+ * предсказуемый fallback для TLS, nonce и salt не используется. */
 #ifndef A7_CRYPTO_RAND_H
 #define A7_CRYPTO_RAND_H
 
@@ -25,5 +27,10 @@ int a7_entropy_setup(mbedtls_entropy_context *ctx);
  * файл library/entropy_poll.c исключён из сборки, а символ даём мы. */
 int mbedtls_platform_entropy_poll(void *data, unsigned char *output, size_t len,
                                   size_t *olen);
+
+#ifdef A7_CRYPTO_RAND_TEST
+/* Только offline unit-тест: принудительно смоделировать отказ обоих backend. */
+void a7_random_test_set_failure(int enabled);
+#endif
 
 #endif /* A7_CRYPTO_RAND_H */

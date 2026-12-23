@@ -139,6 +139,16 @@ static void copy_str(char *dst, size_t cap, const char *src)
     dst[n] = 0;
 }
 
+const char *profile_model(const Config *cfg, const KeyEntry *entry, int tier)
+{
+    static const char *modes[] = {"agent-fast", "agent-normal", "agent-deep"};
+    const Tier *t = tier >= 0 && tier < TIER_COUNT ? &cfg->tiers[tier] : NULL;
+    if (entry && !_stricmp(entry->provider, "agent7xp"))
+        return modes[t && t->enabled ? tier : 1];
+    if (t && t->enabled && t->model[0]) return t->model;
+    return entry && entry->model[0] ? entry->model : cfg->model;
+}
+
 void cfg_defaults(Config *c)
 {
     if (!c) return;
@@ -647,6 +657,8 @@ static void keys_clear_entries(void)
         secure_zero(g_keys[i].provider, sizeof(g_keys[i].provider));
         secure_zero(g_keys[i].url, sizeof(g_keys[i].url));
         secure_zero(g_keys[i].model, sizeof(g_keys[i].model));
+        secure_zero(g_keys[i].proxy, sizeof(g_keys[i].proxy));
+        g_keys[i].proxy_mode = 0;
     }
     g_key_count = 0;
 }
@@ -691,6 +703,12 @@ static char *entries_to_json(size_t *out_len)
         json_write_key(&s, "model");
         json_write_str(&s, g_keys[i].model);
         str_addch(&s, ',');
+        json_write_key(&s, "proxy_mode");
+        json_write_num(&s, (double)g_keys[i].proxy_mode);
+        str_addch(&s, ',');
+        json_write_key(&s, "proxy");
+        json_write_str(&s, g_keys[i].proxy);
+        str_addch(&s, ',');
         json_write_key(&s, "secret");
         json_write_str(&s, g_keys[i].secret ? g_keys[i].secret : "");
         str_addch(&s, '}');
@@ -726,6 +744,9 @@ static int entries_from_json(const char *text, size_t len)
         copy_str(e->url, sizeof(e->url), json_get_str(it, "url", ""));
         /* старые файлы без поля "model" — считаем модель пустой */
         copy_str(e->model, sizeof(e->model), json_get_str(it, "model", ""));
+        e->proxy_mode = json_get_int(it, "proxy_mode", 0);
+        if (e->proxy_mode < 0 || e->proxy_mode > 2) e->proxy_mode = 0;
+        copy_str(e->proxy, sizeof(e->proxy), json_get_str(it, "proxy", ""));
         sec = json_get_str(it, "secret", "");
         e->secret = xstrdup(sec ? sec : "");
         g_key_count++;
@@ -941,34 +962,47 @@ int keys_add_ex(const char *label, const char *provider, const char *url,
 }
 
 int keys_update(int idx, const char *label, const char *provider, const char *url,
-                const char *model, int proxy_mode, const char *proxy, const char *secret)
+                 const char *model, int proxy_mode, const char *proxy, const char *secret)
 {
     KeyEntry *e;
+    KeyEntry old_entry;
+    KeyEntry new_entry;
     char *new_secret = NULL;
 
     cfg_lock();
     if (g_ks_locked || idx < 0 || idx >= g_key_count) { cfg_unlock(); return -1; }
     e = &g_keys[idx];
+    old_entry = *e;
+    new_entry = *e;
 
-    if (label) copy_str(e->label, sizeof(e->label), label);
-    if (provider) copy_str(e->provider, sizeof(e->provider), provider);
-    if (url) copy_str(e->url, sizeof(e->url), url);
-    if (model) copy_str(e->model, sizeof(e->model), model);
+    if (label) copy_str(new_entry.label, sizeof(new_entry.label), label);
+    if (provider) copy_str(new_entry.provider, sizeof(new_entry.provider), provider);
+    if (url) copy_str(new_entry.url, sizeof(new_entry.url), url);
+    if (model) copy_str(new_entry.model, sizeof(new_entry.model), model);
     if (proxy) {
-        e->proxy_mode = (proxy_mode >= 0 && proxy_mode <= 2) ? proxy_mode : 0;
-        copy_str(e->proxy, sizeof(e->proxy), proxy);
+        new_entry.proxy_mode = (proxy_mode >= 0 && proxy_mode <= 2) ? proxy_mode : 0;
+        copy_str(new_entry.proxy, sizeof(new_entry.proxy), proxy);
     }
     if (secret && *secret) {
         new_secret = xstrdup(secret);
         if (!new_secret) { cfg_unlock(); return -1; }
-        if (e->secret) { secure_zero(e->secret, strlen(e->secret)); xfree(e->secret); }
-        e->secret = new_secret;
+        new_entry.secret = new_secret;
     }
+    *e = new_entry;
 
     if (ks_save_current() != 0) {
+        *e = old_entry;
+        if (new_secret) {
+            secure_zero(new_secret, strlen(new_secret));
+            xfree(new_secret);
+        }
         cfg_unlock();
         log_msg("Не удалось сохранить хранилище ключей после изменения");
         return -1;
+    }
+    if (new_secret && old_entry.secret) {
+        secure_zero(old_entry.secret, strlen(old_entry.secret));
+        xfree(old_entry.secret);
     }
     cfg_unlock();
     return 0;
@@ -977,23 +1011,30 @@ int keys_update(int idx, const char *label, const char *provider, const char *ur
 int keys_remove(int idx)
 {
     int i;
+    KeyEntry removed;
+
     cfg_lock();
     if (g_ks_locked || idx < 0 || idx >= g_key_count) { cfg_unlock(); return -1; }
 
-    if (g_keys[idx].secret) {
-        secure_zero(g_keys[idx].secret, strlen(g_keys[idx].secret));
-        xfree(g_keys[idx].secret);
-        g_keys[idx].secret = NULL;
-    }
+    removed = g_keys[idx];
     for (i = idx; i + 1 < g_key_count; i++)
         g_keys[i] = g_keys[i + 1];
     memset(&g_keys[g_key_count - 1], 0, sizeof(KeyEntry));
     g_key_count--;
 
     if (ks_save_current() != 0) {
+        for (i = g_key_count; i > idx; i--)
+            g_keys[i] = g_keys[i - 1];
+        g_keys[idx] = removed;
+        g_key_count++;
         cfg_unlock();
         log_msg("Не удалось сохранить хранилище ключей после удаления");
         return -1;
+    }
+    if (removed.secret) {
+        secure_zero(removed.secret, strlen(removed.secret));
+        xfree(removed.secret);
+        removed.secret = NULL;
     }
     cfg_unlock();
     return 0;

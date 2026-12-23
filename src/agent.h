@@ -25,12 +25,19 @@ typedef enum {
 } AgentEventType;
 
 /* Запрос подтверждения. Окно показывает диалог, пишет result и вызывает SetEvent. */
-typedef struct {
+typedef struct AgentConfirmReq AgentConfirmReq;
+struct AgentConfirmReq {
     char  *title;
     char  *text;
     HANDLE event;
     int    result;      /* 1 = разрешено, 0 = отказ */
-} AgentConfirmReq;
+    /* Внутреннее состояние: окно и рабочий поток владеют отдельными ссылками.
+     * Оно находится здесь, потому что запрос передаётся через LPARAM окна. */
+    AgentConfirmReq *next;
+    void            *owner;
+    volatile LONG    refs;
+    volatile LONG    cancelled;
+};
 
 typedef struct Agent Agent;
 
@@ -44,9 +51,21 @@ void   agent_stop(Agent *a);
 int    agent_busy(Agent *a);
 void   agent_clear_history(Agent *a);
 
+/* Единый отменяемый запрос подтверждения. Окно завершает его через
+ * agent_confirm_complete(); agent_stop() автоматически отклоняет ожидающие запросы. */
+int    agent_confirm_request(Agent *a, const char *title, const char *text);
+int    agent_confirm_local(Agent *a, const char *title, const char *text, volatile LONG *stop);
+void   agent_confirm_complete(AgentConfirmReq *req, int approved);
+
 /* Синхронные проверки для окна настроек (вызывать из рабочего потока). */
 int    agent_test_connection(const char *url, const char *key, const char *model,
                              char *err, size_t errlen);
+/* Расширенная проверка: настройки снапшотятся в worker, поэтому GUI не блокируется.
+ * profile_proxy_mode: 0 = наследовать Config, 1 = прямое, 2 = вручную. */
+int    agent_test_connection_ex(const char *url, const char *key, const char *model,
+                                const Config *cfg, int profile_proxy_mode,
+                                const char *profile_proxy, volatile LONG *stop_flag,
+                                char *err, size_t errlen);
 /* Список моделей: malloc-строка, id моделей через '\n'. NULL при ошибке. */
 char  *agent_list_models(const char *models_url, const char *key,
                          char *err, size_t errlen);

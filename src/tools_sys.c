@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <winsvc.h>
 #include <setupapi.h>
+#include <srrestoreptapi.h>
 #include <iphlpapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
@@ -1391,15 +1392,18 @@ static void b_eventlog(Str *out, const char *logname, int count, const char *lev
         return;
     }
 
-    buf = (BYTE *)xmalloc(65536);
+    {
+        DWORD cap = 65536;
+        buf = (BYTE *)xmalloc(cap);
     while (shown < count && !ctx_stopped(ctx)) {
         DWORD i = 0;
         if (!ReadEventLogW(h, EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ, 0,
-                           buf, 65536, &read, &need)) {
+                           buf, cap, &read, &need)) {
             DWORD e = GetLastError();
-            if (e == ERROR_INSUFFICIENT_BUFFER && need > 65536 && need < 4 * 1024 * 1024) {
+            if (e == ERROR_INSUFFICIENT_BUFFER && need > cap && need < 4 * 1024 * 1024) {
                 xfree(buf);
                 buf = (BYTE *)xmalloc(need);
+                cap = need;
                 continue;
             }
             break;   /* ERROR_EVENTLOG_FILE_CHANGED / конец журнала */
@@ -1496,6 +1500,7 @@ static void b_eventlog(Str *out, const char *logname, int count, const char *lev
                 }
             }
         }
+    }
     }
 
     if (last_mod) FreeLibrary(last_mod);
@@ -1643,32 +1648,19 @@ static void prog_stop(ProgThread *pt)
 
 /* ================= точки восстановления ================= */
 
-typedef struct {
-    DWORD   dwRestorePointType;
-    INT64   llCreationTime;
-    DWORD   dwEventType;
-    DWORD   dwRestorePointFlags;
-    WCHAR   szDescription[256 + 64];
-} A7_RESTOREPOINTINFOW;
-
-typedef struct {
-    DWORD    dwStatus;
-    LONGLONG llSequenceNumber;
-    LONGLONG llLastConfirmedRestorePoint;
-    LONGLONG llLastRejectedRestorePoint;
-    LONGLONG llLastSnapSequenceNumber;
-} A7_STATEMGRSTATUS;
-
-typedef BOOL (WINAPI *A7_SRSetRestorePointW)(A7_RESTOREPOINTINFOW *, A7_STATEMGRSTATUS *);
-typedef DWORD (WINAPI *A7_SREnumRestorePointsW)(LPCWSTR, BOOL (CALLBACK *)(A7_RESTOREPOINTINFOW *, PVOID), PVOID);
+/* Layout берём из SDK: у структур есть #pragma pack(1), самодельные копии
+ * ломали ABI и портили стек вызова sfc.dll. */
+typedef DWORD (WINAPI *A7_SREnumRestorePointsW)(LPCWSTR,
+                                                BOOL (CALLBACK *)(PRESTOREPOINTINFOW, PVOID),
+                                                PVOID);
 
 static char *t_restore_point(const JVal *args, ToolCtx *ctx)
 {
     const char *desc = json_get_str(args, "description", "Точка восстановления Agent7XP");
     HMODULE sfc;
-    A7_SRSetRestorePointW fn;
-    A7_RESTOREPOINTINFOW rpi;
-    A7_STATEMGRSTATUS sm;
+    BOOL (WINAPI *fn)(PRESTOREPOINTINFOW, PSTATEMGRSTATUS);
+    RESTOREPOINTINFOW rpi;
+    STATEMGRSTATUS sm;
     wchar_t *wdesc;
     Str out;
 
@@ -1678,7 +1670,8 @@ static char *t_restore_point(const JVal *args, ToolCtx *ctx)
         return deny_msg();
 
     sfc = LoadLibraryW(L"sfc.dll");
-    fn = sfc ? A7_PROC(sfc, "SRSetRestorePointW", A7_SRSetRestorePointW) : NULL;
+    fn = sfc ? (BOOL (WINAPI *)(PRESTOREPOINTINFOW, PSTATEMGRSTATUS))
+                   (void *)GetProcAddress(sfc, "SRSetRestorePointW") : NULL;
     if (!fn) {
         str_addline(&out, "Библиотека sfc.dll недоступна, пробую через wmic…");
         {
@@ -1698,10 +1691,10 @@ static char *t_restore_point(const JVal *args, ToolCtx *ctx)
     wdesc = u8_to_w(desc);
     memset(&rpi, 0, sizeof(rpi));
     memset(&sm, 0, sizeof(sm));
-    rpi.dwRestorePointType = 0;                 /* APPLICATION_INSTALL */
-    rpi.dwEventType = 100;                      /* BEGIN_SYSTEM_CHANGE */
-    rpi.dwRestorePointFlags = 0;
-    if (wdesc) { wcsncpy(rpi.szDescription, wdesc, 255); rpi.szDescription[255] = 0; }
+    rpi.dwRestorePtType = APPLICATION_INSTALL;
+    rpi.dwEventType = BEGIN_SYSTEM_CHANGE;
+    rpi.llSequenceNumber = 0;
+    if (wdesc) { wcsncpy(rpi.szDescription, wdesc, MAX_DESC_W - 1); rpi.szDescription[MAX_DESC_W - 1] = 0; }
     xfree(wdesc);
 
     ctx_progress(ctx, "Создаю точку восстановления…");
@@ -1711,7 +1704,7 @@ static char *t_restore_point(const JVal *args, ToolCtx *ctx)
         log_msg("tools_sys: создана точка восстановления");
     } else {
         str_addline(&out, "Не удалось создать точку восстановления (код состояния %lu).",
-                    (unsigned long)sm.dwStatus);
+                    (unsigned long)sm.nStatus);
         str_addline(&out, "Возможные причины: нет прав администратора или восстановление системы отключено.");
         str_addline(&out, "Проверьте: Панель управления → Система → Защита системы.");
     }
@@ -1724,21 +1717,13 @@ typedef struct {
     int  count;
 } SrEnumCtx;
 
-static BOOL CALLBACK sr_enum_cb(A7_RESTOREPOINTINFOW *info, PVOID ud)
+static BOOL CALLBACK sr_enum_cb(PRESTOREPOINTINFOW info, PVOID ud)
 {
     SrEnumCtx *c = (SrEnumCtx *)ud;
     if (!info) return FALSE;
     c->count++;
     str_addz(c->out, "• ");
-    {
-        FILETIME ft;
-        SYSTEMTIME st;
-        ft.dwLowDateTime = (DWORD)((unsigned __int64)info->llCreationTime & 0xFFFFFFFFu);
-        ft.dwHighDateTime = (DWORD)(((unsigned __int64)info->llCreationTime >> 32) & 0xFFFFFFFFu);
-        if (FileTimeToSystemTime(&ft, &st))
-            str_addf(c->out, "%02u.%02u.%04u %02u:%02u  ", (unsigned)st.wDay, (unsigned)st.wMonth,
-                     (unsigned)st.wYear, (unsigned)st.wHour, (unsigned)st.wMinute);
-    }
+    str_addf(c->out, "#%lld  ", (long long)info->llSequenceNumber);
     swline(c->out, info->szDescription);
     if (c->count >= 200) return FALSE;
     return TRUE;
@@ -1826,9 +1811,21 @@ static char *t_chkdsk(const JVal *args, ToolCtx *ctx)
     char *res;
     int code = -1;
     char title[256];
+    char safe_drive[4];
 
     str_init(&out);
     if (!drive || !*drive) drive = "C:";
+    /* Только буква диска + двоеточие: иначе через drive можно подмешать
+     * дополнительные ключи chkdsk (/f, /r) в обход подтверждения fix. */
+    if (strlen(drive) != 2 || !((drive[0] >= 'A' && drive[0] <= 'Z') ||
+                                (drive[0] >= 'a' && drive[0] <= 'z')) || drive[1] != ':') {
+        str_addline(&out, "Некорректный диск «%s». Ожидается буква с двоеточием, например C:.", drive);
+        return str_take(&out);
+    }
+    safe_drive[0] = drive[0];
+    safe_drive[1] = ':';
+    safe_drive[2] = 0;
+    drive = safe_drive;
     _snprintf(title, sizeof(title) - 1, "Проверка диска %s", drive);
     title[sizeof(title) - 1] = 0;
     if (!need_confirm(ctx, title, fix ?
@@ -1874,6 +1871,10 @@ static void clean_dir(const wchar_t *dir, int depth, unsigned __int64 *freed,
         wchar_t full[MAX_PATH * 2];
         if (fd.cFileName[0] == L'.' &&
             (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)))
+            continue;
+        /* Не заходим в reparse points (junction/symlink): иначе очистка TEMP
+         * удалит содержимое совершенно другого каталога. */
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
             continue;
         if (ctx_stopped(ctx)) break;
         _snwprintf(full, MAX_PATH * 2 - 1, L"%s\\%s", dir, fd.cFileName);
@@ -1986,6 +1987,7 @@ static char *dev_set_state(const JVal *args, ToolCtx *ctx, int enable)
 
     memset(&pcp, 0, sizeof(pcp));
     pcp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+    pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
     pcp.StateChange = enable ? DICS_ENABLE : DICS_DISABLE;
     pcp.Scope = DICS_FLAG_GLOBAL;
     pcp.HwProfile = 0;
@@ -2349,6 +2351,45 @@ static char *t_sync_time(const JVal *args, ToolCtx *ctx)
 }
 
 /* ================= обёртки run ================= */
+
+/* Не опрашиваем сетевые диски, CD и съёмные носители на неисправном ПК. */
+static char *t_quick_check(const JVal *args, ToolCtx *ctx)
+{
+    Str s;
+    MEMORYSTATUSEX ms = {0};
+    ULARGE_INTEGER avail, total;
+    wchar_t win[MAX_PATH];
+    UINT n;
+    str_init(&s);
+    str_addline(&s, "%s. Права администратора: %s.", os_ver()->name, is_admin() ? "есть" : "нет");
+    b_cpu(&s);
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        str_addz(&s, "ОЗУ: доступно ");
+        add_bytes(&s, ms.ullAvailPhys);
+        str_addz(&s, " из ");
+        add_bytes(&s, ms.ullTotalPhys);
+        str_addline(&s, " (занято %lu%%).", (unsigned long)ms.dwMemoryLoad);
+        if (ms.dwMemoryLoad >= 90)
+            str_addline(&s, "Мало памяти. Сохраните работу и закройте ненужные программы.");
+    } else str_addline(&s, "Не удалось проверить ОЗУ.");
+    if (ctx_stopped(ctx)) return str_take(&s);
+    n = GetWindowsDirectoryW(win, MAX_PATH);
+    str_addz(&s, "Системный диск: ");
+    if (n >= 3 && n < MAX_PATH && win[1] == L':' && win[2] == L'\\' &&
+        GetDiskFreeSpaceExW(win, &avail, &total, NULL)) {
+        str_addf(&s, "%c: доступно ", (int)win[0]);
+        add_bytes(&s, avail.QuadPart);
+        str_addz(&s, " из ");
+        add_bytes(&s, total.QuadPart);
+        str_addch(&s, '\n');
+        if (avail.QuadPart < 512ULL * 1024 * 1024 ||
+            (avail.QuadPart < total.QuadPart / 20 && avail.QuadPart < 5ULL * 1024 * 1024 * 1024))
+            str_addline(&s, "Мало места для временных файлов и обновлений Windows.");
+    } else str_addline(&s, "не удалось определить свободное место.");
+    if (!ctx_stopped(ctx)) b_devices(&s, 1, 10);
+    return str_take(&s);
+}
 
 static char *t_sysinfo(const JVal *args, ToolCtx *ctx)
 {
@@ -2750,6 +2791,7 @@ static char *d_sync_time(const JVal *a) { return desc_fixed("Синхрониз�
 /* ================= таблица действий ================= */
 
 const ToolDef g_tools_sys[] = {
+    { "quick_check", "safe", "{\"action\":\"quick_check\"}", d_sysinfo, t_quick_check },
     { "sysinfo", "safe", "{\"action\":\"sysinfo\"}", d_sysinfo, t_sysinfo },
     { "profile", "safe", "{\"action\":\"profile\"}", d_profile, t_profile },
     { "memory", "safe", "{\"action\":\"memory\"}", d_memory, t_memory },

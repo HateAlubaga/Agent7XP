@@ -85,6 +85,16 @@ static void test_ini(void)
     strcpy(a.vision_model, "зрение-модель");
     a.send_screens = 1;
     a.first_run_done = 1;
+    {
+        KeyEntry k = {0};
+        strcpy(k.provider, "agent7xp");
+        check(!strcmp(profile_model(&a,&k,0),"agent-fast"), "gateway fast");
+        check(!strcmp(profile_model(&a,&k,1),"agent-normal"), "gateway normal");
+        check(!strcmp(profile_model(&a,&k,2),"agent-deep"), "gateway deep");
+        strcpy(k.provider, "custom");
+        strcpy(k.model, "provider-specific");
+        check(!strcmp(profile_model(&a,&k,0),"provider-specific"), "custom model unchanged");
+    }
 
     check(cfg_save(&a) == 0, "cfg_save() вернул 0");
 
@@ -180,14 +190,17 @@ static void test_keys_reload(void)
     check(e && strcmp(e->model, "") == 0, "model пустой после перезагрузки");
 
     /* Добавим запись с моделью и проверим, что она тоже переживает перезапуск. */
-    check(keys_add("Профиль с моделью", "custom", "https://local:1234/v1/chat/completions",
-                   "qwen2.5-coder", "secret-custom-CCC333") == 0, "keys_add с моделью");
+    check(keys_add_ex("Профиль с моделью", "custom", "http://127.0.0.1:8123/v1/chat/completions",
+                      "qwen2.5-coder", 2, "127.0.0.1:9090",
+                      "secret-custom-CCC333") == 0, "keys_add_ex с моделью и прокси");
     keys_wipe();
     check(keys_init() == 0, "keys_init() = 0");
     check(keys_count() == 2, "две записи");
     e = keys_at(1);
     check(e && strcmp(e->model, "qwen2.5-coder") == 0, "model прочитан обратно");
     check(e && strcmp(e->secret, "secret-custom-CCC333") == 0, "секрет прочитан обратно");
+    check(e && e->proxy_mode == 2, "per-profile proxy_mode прочитан обратно");
+    check(e && strcmp(e->proxy, "127.0.0.1:9090") == 0, "per-profile proxy прочитан обратно");
 }
 
 static void test_no_plaintext_on_disk(void)
@@ -214,6 +227,7 @@ static void test_no_plaintext_on_disk(void)
     check(strstr(raw, "secret-custom-CCC333") == NULL, "секрет #3 не встречается в файле");
     check(strstr(raw, "qwen2.5-coder") == NULL, "модель не встречается в файле");
     check(strstr(raw, "Профиль") == NULL, "label не встречается в файле");
+    check(strstr(raw, "127.0.0.1:9090") == NULL, "прокси не встречается в файле открытым текстом");
 
     printf("  размер файла ключей: %lu байт\n", (unsigned long)n);
     xfree(raw);
@@ -243,6 +257,8 @@ static void test_passphrase(void)
     e = keys_at(1);
     check(e && strcmp(e->secret, "secret-custom-CCC333") == 0, "секрет #3 на месте");
     check(e && strcmp(e->model, "qwen2.5-coder") == 0, "model на месте");
+    check(e && e->proxy_mode == 2 && strcmp(e->proxy, "127.0.0.1:9090") == 0,
+          "прокси на месте после перешифровки");
 
     /* Возврат к привязке к ПК. */
     check(keys_set_passphrase(NULL) == 0, "keys_set_passphrase(NULL) = 0");
@@ -274,11 +290,88 @@ static void test_old_format_without_model(void)
 static void test_builtin(void)
 {
     printf("\n== встроенный ключ ==\n");
-    check(builtin_key() == NULL, "builtin_key() == NULL (блоб пуст)");
+    check(builtin_key() == NULL, "тестовый empty_builtin не содержит ключа");
     check(builtin_key_provider() != NULL, "builtin_key_provider() не NULL");
     check(builtin_key_url() != NULL, "builtin_key_url() не NULL");
+    check_str(builtin_key_url(), "", "тестовый built-in URL пуст: внешнего fallback нет");
     printf("  provider: %s\n", builtin_key_provider());
     printf("  url: %s\n", builtin_key_url());
+}
+
+static void test_write_failure_rollback(void)
+{
+    const KeyEntry *e;
+    wchar_t *path = NULL;
+    wchar_t *backup = NULL;
+    int blocked = 0;
+    int restored = 0;
+
+    printf("\n== откат keys_update/remove при ошибке записи ==\n");
+
+    path = cfg_path(APP_KEYS_NAME);
+    backup = cfg_path(L"agent7xp.keys.rollback-backup");
+    check(path != NULL && backup != NULL, "пути для rollback-теста получены");
+    if (!path || !backup) goto done;
+
+    file_delete_w(backup);
+    if (!MoveFileExW(path, backup, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        check(0, "файл ключей временно перемещён в backup");
+        goto done;
+    }
+    if (!CreateDirectoryW(path, NULL)) {
+        check(0, "создана искусственная ошибка замены файла ключей");
+        MoveFileExW(backup, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        goto done;
+    }
+    blocked = 1;
+
+    /* Каталог по пути назначения нельзя заменить через MoveFileExW: tmp-файл
+     * создаётся, но атомарная замена гарантированно завершается ошибкой. */
+    check(keys_update(0, "ИЗМЕНЕНО", "changed", "http://127.0.0.1:1/",
+                      "changed-model", 2, "127.0.0.1:9999",
+                      "changed-secret") == -1,
+          "keys_update возвращает -1 при ошибке записи");
+    check(keys_count() == 2, "keys_update не меняет счётчик при ошибке");
+    e = keys_at(0);
+    check(e && strcmp(e->label, "OpenAI запасной") == 0, "label откачен после keys_update");
+    check(e && strcmp(e->provider, "openai") == 0, "provider откачен после keys_update");
+    check(e && strcmp(e->model, "") == 0, "model откачена после keys_update");
+    check(e && e->proxy_mode == 0 && e->proxy[0] == 0, "proxy откачен после keys_update");
+    check(e && strcmp(e->secret, "secret-openai-BBB222") == 0,
+          "secret откачен после keys_update");
+
+    check(keys_remove(0) == -1, "keys_remove возвращает -1 при ошибке записи");
+    check(keys_count() == 2, "keys_remove не меняет счётчик при ошибке");
+    e = keys_at(0);
+    check(e && strcmp(e->secret, "secret-openai-BBB222") == 0,
+          "удалённая запись восстановлена после keys_remove");
+    e = keys_at(1);
+    check(e && strcmp(e->secret, "secret-custom-CCC333") == 0 &&
+          e->proxy_mode == 2 && strcmp(e->proxy, "127.0.0.1:9090") == 0,
+          "соседняя запись и её proxy сохранены после keys_remove");
+
+done:
+    if (blocked) {
+        if (!RemoveDirectoryW(path)) {
+            check(0, "каталог-блокировщик удалён");
+        } else if (!MoveFileExW(backup, path,
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            check(0, "исходный файл ключей восстановлен");
+        } else {
+            restored = 1;
+        }
+    }
+    xfree(path);
+    xfree(backup);
+
+    if (restored) {
+        keys_wipe();
+        check(keys_init() == 0, "файл после rollback-теста читается");
+        check(keys_count() == 2, "на диске остались обе исходные записи");
+        e = keys_at(0);
+        check(e && strcmp(e->secret, "secret-openai-BBB222") == 0,
+              "содержимое на диске не изменилось");
+    }
 }
 
 int main(void)
@@ -297,6 +390,7 @@ int main(void)
     test_no_plaintext_on_disk();
     test_passphrase();
     test_old_format_without_model();
+    test_write_failure_rollback();
     test_builtin();
 
     keys_wipe();

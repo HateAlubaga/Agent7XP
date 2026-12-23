@@ -70,6 +70,8 @@ typedef struct {
     char *secret;         /* расшифрованный ключ, только в памяти */
 } KeyEntry;
 
+const char *profile_model(const Config *cfg, const KeyEntry *entry, int tier);
+
 /* Параметры для добавления/изменения профиля. */
 typedef struct {
     const char *label;
@@ -92,7 +94,8 @@ int   keys_add_ex(const char *label, const char *provider, const char *url,
                   const char *model, int proxy_mode, const char *proxy, const char *secret);
 /* Изменение записи по индексу (secret == NULL — оставить прежний; proxy == NULL — не менять). */
 int   keys_update(int idx, const char *label, const char *provider, const char *url,
-                  const char *model, int proxy_mode, const char *proxy, const char *secret);
+                   const char *model, int proxy_mode, const char *proxy, const char *secret);
+int   keys_remove(int idx);     /* удалить профиль; при ошибке записи состояние не меняется */
 void  keys_wipe(void);        /* зачистить секреты в памяти */
 int   keys_set_passphrase(const char *pass);  /* NULL или "" — сбросить пароль (привязка к ПК) */
 int   keys_has_passphrase(void);

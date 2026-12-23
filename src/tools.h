@@ -50,9 +50,29 @@ void  tools_prompt_section(Str *out);
 
 /* Утилиты для модулей инструментов. */
 char *tools_generic_desc(const char *action, const JVal *args);  /* "Выполняю: <action>" */
+/* Максимум сохраняемого OEM/UTF-8 вывода одной команды. Излишек читается и
+ * отбрасывается, чтобы ребёнок не заблокировался на заполненном pipe. */
+#define TOOLS_CMD_OUTPUT_LIMIT (256u * 1024u)
+
 /* Запустить консольную команду с захватом вывода. Возвращает UTF-8 текст
  * (код возврата + stdout + stderr, декодированный из OEM-кодировки), malloc.
  * timeout_ms = 0 -> 120000. Код возврата пишется в *exit_code (может быть NULL). */
 char *tools_run_cmd(const char *command, int timeout_ms, int *exit_code, volatile LONG *stop_flag);
+
+/* Для известной системной утилиты без пути возвращает абсолютный путь в
+ * System32 (wmic — в System32\\wbem). 1 = resolved, 0 = не системная утилита,
+ * -1 = утилита распознана, но безопасный путь построить нельзя. */
+int tools_resolve_system_exe(const wchar_t *command, wchar_t *app, size_t app_chars);
+
+#ifdef A7XP_TEST_HOOKS
+/* Изолированные тестовые seams; в production-сборке отсутствуют. */
+void tools_fs_test_set_send_input(void *fn);
+void tools_net_test_set_request(void *fn);
+void tools_net_test_set_run_cmd(void *fn);
+void tools_sys_test_clean_dir(const wchar_t *root, unsigned long *count,
+                              unsigned long *skipped);
+DWORD tools_sys_test_eventlog_capacity(DWORD current, DWORD needed, DWORD error);
+void tools_sys_test_init_propchange(void *params, int enable);
+#endif
 
 #endif /* A7_TOOLS_H */

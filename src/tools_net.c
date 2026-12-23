@@ -279,9 +279,14 @@ static int append_adapters(Str *out)
         row.dwIndex = p->Index;
         if (GetIfEntry(&row) == NO_ERROR) {
             const char *st = "неизвестно";
-            if (row.dwOperStatus == 1) st = "подключён";
-            else if (row.dwOperStatus == 2) st = "не подключён";
-            else if (row.dwOperStatus == 5) st = "отключён";
+            switch (row.dwOperStatus) {
+            case MIB_IF_OPER_STATUS_NON_OPERATIONAL: st = "не работает"; break;
+            case MIB_IF_OPER_STATUS_UNREACHABLE: st = "недоступен"; break;
+            case MIB_IF_OPER_STATUS_DISCONNECTED: st = "нет подключения"; break;
+            case MIB_IF_OPER_STATUS_CONNECTING: st = "подключается"; break;
+            case MIB_IF_OPER_STATUS_CONNECTED: st = "подключён"; break;
+            case MIB_IF_OPER_STATUS_OPERATIONAL: st = "работает"; break;
+            }
             str_addline(out, "  Статус: %s (oper=%lu)", st, (unsigned long)row.dwOperStatus);
         } else {
             str_addline(out, "  Статус: определить не удалось");
@@ -300,15 +305,18 @@ static int append_adapters(Str *out)
                     p->DhcpEnabled && p->DhcpServer.IpAddress.String[0] ? p->DhcpServer.IpAddress.String : "");
 
         {
-            IP_PER_ADAPTER_INFO pai;
-            ULONG plen = (ULONG)sizeof pai;
-            memset(&pai, 0, sizeof pai);
-            if (GetPerAdapterInfo(p->Index, &pai, &plen) == NO_ERROR) {
-                for (ip = &pai.DnsServerList; ip; ip = ip->Next) {
+            ULONG plen = 0;
+            IP_PER_ADAPTER_INFO *pai = NULL;
+            if (GetPerAdapterInfo(p->Index, NULL, &plen) == ERROR_BUFFER_OVERFLOW &&
+                plen >= sizeof(*pai) && plen <= 65536)
+                pai = (IP_PER_ADAPTER_INFO *)xmalloc(plen);
+            if (pai && GetPerAdapterInfo(p->Index, pai, &plen) == NO_ERROR) {
+                for (ip = &pai->DnsServerList; ip; ip = ip->Next) {
                     if (ip->IpAddress.String[0] == 0) continue;
                     str_addline(out, "  DNS: %s", ip->IpAddress.String);
                 }
-            }
+            } else str_addline(out, "  DNS: настройки недоступны.");
+            xfree(pai);
         }
         str_addline(out, "");
     }
@@ -494,6 +502,8 @@ static char *t_dns_test(const JVal *args, ToolCtx *ctx)
         str_addline(&out, "  системный DNS: не удалось разрешить имя");
     }
 
+    if (!_stricmp(host, "localhost") || !_stricmp(host, "localhost.") || stopped(ctx))
+        return str_take(&out);
     /* прямые запросы */
     for (i = 0; i < 2; i++) {
         char ips[4][64];
@@ -534,7 +544,9 @@ static char *t_http_check(const JVal *args, ToolCtx *ctx)
     r.progress = (NetProgressFn)(ctx ? (void *)ctx->progress : NULL);
     r.ud = ctx ? ctx->ud : NULL;
     r.stop_flag = ctx ? ctx->stop_flag : NULL;
-    r.public_proxy_fallback = 1;
+    /* Публичный прокси — только явный opt-in пользователя (настройка), а не
+     * молчаливая подмена соединения для диагностического запроса. */
+    r.public_proxy_fallback = 0;
 
     TPROG(ctx, "Проверяю %s ...", url);
     str_init(&out);
@@ -605,11 +617,22 @@ static char *t_download(const JVal *args, ToolCtx *ctx)
     char *res = NULL;
 
     if (!url || !path) return xstrdup("Укажите параметры url и path.");
-    if (!ask(ctx, "Скачивание файла",
-             "Файл будет скачан из сети и записан на диск. Продолжить?")) return declined();
 
     wpath = u8_to_w(path);
     if (!wpath) return xstrdup("Не удалось преобразовать путь.");
+
+    {
+        Str q;
+        str_init(&q);
+        str_addf(&q, "Скачать из сети:\n%s\n\nи записать файл (с заменой, если он существует):\n%s",
+                 url, path);
+        if (!ask(ctx, "Скачивание файла", q.data ? q.data : path)) {
+            str_free(&q);
+            xfree(wpath);
+            return declined();
+        }
+        str_free(&q);
+    }
 
     /* создаём родительские каталоги */
     {
@@ -635,7 +658,7 @@ static char *t_download(const JVal *args, ToolCtx *ctx)
     r.progress = (NetProgressFn)(ctx ? (void *)ctx->progress : NULL);
     r.ud = ctx ? ctx->ud : NULL;
     r.stop_flag = ctx ? ctx->stop_flag : NULL;
-    r.public_proxy_fallback = 1;
+    r.public_proxy_fallback = 0;
 
     TPROG(ctx, "Скачиваю %s ...", url);
     str_init(&out);
@@ -813,18 +836,22 @@ static char *t_net_renew_ip(const JVal *args, ToolCtx *ctx)
 static char *t_net_reset_winsock(const JVal *args, ToolCtx *ctx)
 {
     char *res;
+    int code = -1;
     (void)args;
 
     if (!ask(ctx, "Сброс Winsock",
              "Будет сброшен каталог Winsock. После этого обычно требуется перезагрузка. "
              "Продолжить?")) return declined();
     TPROG(ctx, "Сбрасываю Winsock ...");
-    res = tools_run_cmd("netsh winsock reset", 120000, NULL, ctx ? ctx->stop_flag : NULL);
+    res = tools_run_cmd("netsh winsock reset", 120000, &code, ctx ? ctx->stop_flag : NULL);
     {
         Str out;
         str_init(&out);
         if (res) str_addz(&out, res);
-        str_addline(&out, "Сброс Winsock выполнен. Рекомендуется перезагрузить компьютер.");
+        if (code == 0)
+            str_addline(&out, "Сброс Winsock выполнен. Рекомендуется перезагрузить компьютер.");
+        else
+            str_addline(&out, "Сброс Winsock НЕ выполнен (код %d). Проверьте права администратора.", code);
         if (res) xfree(res);
         return str_take(&out);
     }
@@ -836,6 +863,7 @@ static char *t_net_reset_tcpip(const JVal *args, ToolCtx *ctx)
     char *res;
     Str out;
     int xp = os_is_xp();
+    int code = -1;
     (void)args;
 
     if (!ask(ctx, "Сброс стека TCP/IP",
@@ -851,9 +879,12 @@ static char *t_net_reset_tcpip(const JVal *args, ToolCtx *ctx)
         s_copy_local(cmd, sizeof cmd, "netsh int ip reset");
     }
     TPROG(ctx, "Сбрасываю стек TCP/IP ...");
-    res = tools_run_cmd(cmd, 180000, NULL, ctx ? ctx->stop_flag : NULL);
+    res = tools_run_cmd(cmd, 180000, &code, ctx ? ctx->stop_flag : NULL);
     if (res) { str_addz(&out, res); xfree(res); }
-    str_addline(&out, "Сброс TCP/IP выполнен. Рекомендуется перезагрузить компьютер.");
+    if (code == 0)
+        str_addline(&out, "Сброс TCP/IP выполнен. Рекомендуется перезагрузить компьютер.");
+    else
+        str_addline(&out, "Сброс TCP/IP НЕ выполнен (код %d). Проверьте права администратора.", code);
     return str_take(&out);
 }
 
@@ -1159,7 +1190,7 @@ static char *t_net_fix_auto(const JVal *args, ToolCtx *ctx)
         r.method = "GET";
         r.timeout_ms = 20000;
         r.follow_redirects = 2;
-        r.public_proxy_fallback = 1;
+        r.public_proxy_fallback = 0;
         r.stop_flag = ctx ? ctx->stop_flag : NULL;
         str_addline(&out, "Проверка HTTPS после лечения:");
         if (net_request(&r, &resp))

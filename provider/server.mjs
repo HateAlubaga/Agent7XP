@@ -1,0 +1,163 @@
+import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { once } from 'node:events';
+
+function routes(env) {
+  const surplus = model => env.SURPLUS_KEY && {
+    name:'Surplus', url:'https://api.surplusintelligence.ai/v1/chat/completions',
+    key:env.SURPLUS_KEY, model
+  };
+  const any = env.ANYMODEL_KEY && {
+    name:'AnyModel', url:'https://anymodel.org/v1/chat/completions',
+    key:env.ANYMODEL_KEY, model:env.ANYMODEL_MODEL || 'ds/deepseek-v4-flash'
+  };
+  const groq = model => [...new Set([env.GROQ_KEY_1,env.GROQ_KEY_2].filter(Boolean))]
+    .map(key=>({name:'Groq',url:'https://api.groq.com/openai/v1/chat/completions',key,model}));
+  const backup = [
+    env.GEMINI_KEY && {name:'Gemini',url:'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      key:env.GEMINI_KEY,model:env.GEMINI_MODEL || 'gemini-3.1-flash-lite'},
+    env.ENABLE_LLM7 === '1' && {name:'LLM7', url:'https://api.llm7.io/v1/chat/completions',
+      key:env.LLM7_KEY, model:env.LLM7_MODEL || 'default'},
+    env.ENABLE_KILO === '1' && {name:'Kilo', url:'https://ai-gateway.kilo.ai/api/v1/chat/completions',
+      key:env.KILO_KEY, model:env.KILO_MODEL || 'kilo-auto/free'}
+  ];
+  const fast = surplus(env.SURPLUS_FAST || 'openai-gpt-oss-20b');
+  const deep = surplus(env.SURPLUS_DEEP || 'openai-gpt-oss-120b');
+  const quickGroq = groq(env.GROQ_FAST || 'openai/gpt-oss-20b');
+  const deepGroq = groq(env.GROQ_DEEP || 'openai/gpt-oss-120b');
+  return new Map([
+    ['agent-fast', [...quickGroq, fast, any, ...backup].filter(Boolean)],
+    ['agent-normal', [...deepGroq, deep, any, ...backup].filter(Boolean)],
+    ['agent-deep', [deep, ...deepGroq, any, ...backup].filter(Boolean)]
+  ]);
+}
+
+function json(res, code, data) {
+  res.writeHead(code, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+  res.end(JSON.stringify(data));
+}
+const fail = (res, code, message) => json(res, code, {error:{message}});
+
+async function* content(response) {
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+    const data = await response.json();
+    const text = data.choices?.[0]?.message?.content;
+    if (typeof text === 'string') yield text;
+    return;
+  }
+  let pending = '';
+  for await (const part of response.body.pipeThrough(new TextDecoderStream())) {
+    pending += part;
+    if (pending.length > 1024 * 1024) throw Error('oversize event');
+    const lines = pending.split('\n');
+    pending = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const value = line.slice(5).trim();
+      if (value === '[DONE]') return;
+      const event = JSON.parse(value);
+      if (event.error) throw Error('upstream stream error');
+      const delta = event.choices?.[0]?.delta?.content;
+      if (typeof delta === 'string' && delta) yield delta;
+    }
+  }
+  throw Error('incomplete stream');
+}
+
+export function createGateway(env, request = fetch) {
+  const plans = routes(env);
+  const clients = new Map((env.AGENT_TOKENS || '').split(',').map(s=>s.trim())
+    .filter(Boolean).map(token=>[`Bearer ${token}`, {start:0, count:0}]));
+  if (!clients.size || [...clients.keys()].some(s=>s.length < 39))
+    throw Error('Set AGENT_TOKENS: at least 32 characters per client token');
+  if (!plans.get('agent-fast').length) throw Error('Configure at least one provider');
+  const rpm = Number(env.RPM || 12);
+  if (!Number.isSafeInteger(rpm) || rpm < 1) throw Error('Invalid RPM');
+  let active = 0;
+  return createServer({requestTimeout:15000}, async (req,res) => {
+    if (req.method === 'GET' && req.url === '/health') return json(res,200,{ok:true});
+    const client = clients.get(req.headers.authorization);
+    if (!client) return fail(res,401,'Неверный токен Agent7XP.');
+    if (req.method === 'GET' && req.url === '/v1/models')
+      return json(res,200,{object:'list',data:[...plans.keys()].map(id=>({id,object:'model'}))});
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions')
+      return fail(res,404,'Неизвестный адрес.');
+    if (Date.now()-client.start >= 60000) Object.assign(client,{start:Date.now(),count:0});
+    if (++client.count > rpm || active >= 12) return fail(res,429,'Лимит запросов. Повторите через минуту.');
+    active++;
+    const abort = new AbortController();
+    res.on('close',()=>abort.abort());
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 256*1024) return fail(res,413,'Слишком большой контекст. Начните новый чат.');
+        chunks.push(chunk);
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      const plan = plans.get(body.model);
+      if (!plan || !Array.isArray(body.messages) || !body.messages.length ||
+          body.messages.length > 128 || !body.messages.every(m=>m &&
+            ['system','user','assistant'].includes(m.role) && typeof m.content === 'string'))
+        return fail(res,400,'Проверьте режим и сообщения.');
+      const stream = body.stream === true;
+      const messages = body.messages.map(({role,content})=>({role,content}));
+      const max_tokens = Number.isInteger(body.max_tokens) && body.max_tokens > 0
+        ? Math.min(body.max_tokens,2048) : 2048;
+      const deadline = Date.now()+145000;
+      for (const [index,target] of plan.entries()) {
+        if (abort.signal.aborted) return;
+        const headers = {'content-type':'application/json'};
+        if (target.key) headers.authorization = `Bearer ${target.key}`;
+        const remaining = deadline-Date.now();
+        if (remaining <= 0) break;
+        const timeout = Math.min(35000,Math.floor(remaining/(plan.length-index)));
+        const signal = AbortSignal.any([abort.signal,AbortSignal.timeout(timeout)]);
+        try {
+          const upstream = await request(target.url, {
+            method:'POST', headers, redirect:'error', signal,
+            body:JSON.stringify({model:target.model,messages,stream,max_tokens,temperature:0.2})
+          });
+          if (!upstream.ok) {
+            await upstream.body?.cancel();
+            console.warn(target.name,upstream.status);
+            continue;
+          }
+          let text = '';
+          for await (const piece of content(upstream)) {
+            text += piece;
+            if (text.length > 256*1024) throw Error('oversize answer');
+            if (!stream || !text.trim()) continue;
+            if (!res.headersSent) res.writeHead(200, {
+              'content-type':'text/event-stream','cache-control':'no-store',
+              'x-accel-buffering':'no','x-agent-provider':target.name
+            });
+            const event = {model:body.model,choices:[{index:0,delta:{content:piece}}]};
+            if (!res.write(`data: ${JSON.stringify(event)}\n\n`)) await once(res,'drain',{signal});
+          }
+          if (!text.trim()) continue;
+          if (stream) return res.end('data: [DONE]\n\n');
+          res.setHeader('x-agent-provider',target.name);
+          return json(res,200,{model:body.model,choices:[{index:0,
+            message:{role:'assistant',content:text},finish_reason:'stop'}]});
+        } catch {
+          if (res.headersSent) return res.destroy();
+          console.warn(target.name,'connection or response failed');
+        }
+      }
+      return fail(res,502,'Ни один провайдер не ответил.');
+    } catch {
+      if (!res.headersSent) fail(res,400,'Ошибка запроса.');
+      else res.destroy();
+    } finally { active--; }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const server = createGateway(process.env);
+  server.listen(Number(process.env.PORT || 8080),process.env.HOST || '0.0.0.0',()=>{
+    console.log('Agent7XP gateway listening',server.address().port);
+  });
+  process.on('SIGTERM',()=>server.close());
+}

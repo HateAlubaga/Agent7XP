@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include "net.h"
+#include "routes.h"
 #include "util.h"
 #include "crypto_rand.h"
 #include "ca_bundle.h"
@@ -46,6 +47,20 @@ static void s_copy_str(char *dst, size_t cap, Str *t)
 {
     s_copy(dst, cap, t->data ? t->data : "");
     str_free(t);
+}
+
+static void secret_free(char *p)
+{
+    if (!p) return;
+    secure_zero(p, strlen(p));
+    xfree(p);
+}
+
+static void secret_str_free(Str *s)
+{
+    if (!s) return;
+    if (s->data) secure_zero(s->data, s->cap);
+    str_free(s);
 }
 
 /* Форматирование в фиксированный буфер — только через str_addf (правило §3). */
@@ -209,7 +224,10 @@ void net_global_free(void)
 void net_response_free(NetResponse *r)
 {
     if (!r) return;
-    if (r->body) xfree(r->body);
+    if (r->body) {
+        secure_zero(r->body, r->body_len);
+        xfree(r->body);
+    }
     r->body = NULL;
     r->body_len = 0;
 }
@@ -247,7 +265,7 @@ typedef struct {
 
 static void url_free(A7Url *u)
 {
-    if (u && u->path) { xfree(u->path); u->path = NULL; }
+    if (u && u->path) { secret_free(u->path); u->path = NULL; }
 }
 
 static int url_parse(const char *url, A7Url *u, char *err, size_t errlen)
@@ -334,15 +352,16 @@ static char *url_resolve(const A7Url *base, const char *loc)
         str_addz(&out, p);
         return str_take(&out);
     }
+    if (p[0] == '/' && p[1] == '/') {
+        str_addf(&out, "%s:", base->https ? "https" : "http");
+        str_addz(&out, p);
+        return str_take(&out);
+    }
     str_addf(&out, "%s://", base->https ? "https" : "http");
     if (base->ipv6) str_addf(&out, "[%s]", base->host);
     else str_addz(&out, base->host);
     if (base->port != (base->https ? 443 : 80)) str_addf(&out, ":%d", base->port);
 
-    if (p[0] == '/' && p[1] == '/') {
-        str_addz(&out, p + 2);
-        return str_take(&out);
-    }
     if (p[0] == '/') {
         str_addz(&out, p);
         return str_take(&out);
@@ -776,26 +795,33 @@ static int a7_resolve(const char *host, int port, A7AddrList *l,
 static int wait_sock(SOCKET s, int for_write, double deadline,
                      volatile LONG *stop, char *err, size_t errlen)
 {
-    fd_set fds;
-    struct timeval tv;
-    double left;
-    int n;
+    for (;;) {
+        fd_set fds;
+        struct timeval tv;
+        double left;
+        double slice;
+        int n;
 
-    if (stop && *stop) { s_copy(err, errlen, "Остановлено пользователем."); return -1; }
-    left = deadline - now_ms();
-    if (left <= 0) { s_copy(err, errlen, "Превышено время ожидания."); return -1; }
+        if (stop && *stop) { s_copy(err, errlen, "Остановлено пользователем."); return -1; }
+        left = deadline - now_ms();
+        if (left <= 0) { s_copy(err, errlen, "Превышено время ожидания."); return -1; }
 
-    FD_ZERO(&fds);
-    FD_SET(s, &fds);
-    tv.tv_sec = (long)(left / 1000.0);
-    tv.tv_usec = (long)((left - (double)tv.tv_sec * 1000.0) * 1000.0);
-    if (tv.tv_usec < 0) tv.tv_usec = 0;
+        /* Не ждём весь deadline одним select: Stop должен работать и без пакетов. */
+        slice = left < 200.0 ? left : 200.0;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        tv.tv_sec = (long)(slice / 1000.0);
+        tv.tv_usec = (long)((slice - (double)tv.tv_sec * 1000.0) * 1000.0);
+        if (tv.tv_usec < 0) tv.tv_usec = 0;
 
-    n = for_write ? select(0, NULL, &fds, NULL, &tv)
-                  : select(0, &fds, NULL, NULL, &tv);
-    if (n < 0) { s_copy(err, errlen, "Ошибка ожидания сокета."); return -1; }
-    if (n == 0) { s_copy(err, errlen, "Превышено время ожидания."); return -1; }
-    return 0;
+        n = for_write ? select(0, NULL, &fds, NULL, &tv)
+                      : select(0, &fds, NULL, NULL, &tv);
+        if (n > 0) return 0;
+        if (n < 0 && WSAGetLastError() != WSAEINTR) {
+            s_copy(err, errlen, "Ошибка ожидания сокета.");
+            return -1;
+        }
+    }
 }
 
 static int connect_one(const A7Addr *a, double deadline, int timeout_ms,
@@ -860,18 +886,22 @@ static void conn_init(A7Conn *c)
     memset(c, 0, sizeof *c);
     c->sock = INVALID_SOCKET;
     c->deadline = now_ms() + 60000.0;
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->conf);
+    mbedtls_entropy_init(&c->entropy);
+    mbedtls_ctr_drbg_init(&c->drbg);
 }
 
 static void conn_close(A7Conn *c)
 {
     if (c->tls) {
         mbedtls_ssl_close_notify(&c->ssl);
-        mbedtls_ssl_free(&c->ssl);
-        mbedtls_ssl_config_free(&c->conf);
-        mbedtls_ctr_drbg_free(&c->drbg);
-        mbedtls_entropy_free(&c->entropy);
         c->tls = 0;
     }
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->conf);
+    mbedtls_ctr_drbg_free(&c->drbg);
+    mbedtls_entropy_free(&c->entropy);
     if (c->sock != INVALID_SOCKET) {
         closesocket(c->sock);
         c->sock = INVALID_SOCKET;
@@ -910,21 +940,16 @@ static int tls_setup(A7Conn *c, const char *host, int allow_bad_cert,
     mbedtls_x509_crt *ca = NULL;
     int r;
 
-    mbedtls_entropy_init(&c->entropy);
     if (a7_entropy_setup(&c->entropy) != 0) {
         s_copy(err, errlen, "Не удалось подключить источник энтропии.");
         return -1;
     }
-    mbedtls_ctr_drbg_init(&c->drbg);
     r = mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy,
                               (const unsigned char *)"agent7xp-net", 12);
     if (r != 0) {
         s_copy(err, errlen, "Не удалось инициализировать генератор случайных чисел (TLS).");
         return -1;
     }
-    mbedtls_ssl_init(&c->ssl);
-    mbedtls_ssl_config_init(&c->conf);
-
     r = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
                                     MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT);
@@ -1433,14 +1458,10 @@ static int proxy_parse(const char *spec, const char *scheme, A7Proxy *p,
     if (!spec || !*spec) { s_copy(err, errlen, "Пустая строка прокси."); return -1; }
     s_copy(buf, sizeof buf, spec);
 
-    while (*s == ' ' || *s == '\t') s++;
-    {
-        char *p2 = strstr(s, "://");
-        if (p2) s = p2 + 3;
-    }
-
+    trim_inplace(s);
     /* формат "http=host:port;https=host:port" */
-    if (strchr(s, '=')) {
+    if (strchr(s, ';') || str_ineq_n(s, "http=", 5) || str_ineq_n(s, "https=", 6) ||
+        str_ineq_n(s, "socks=", 6) || str_ineq_n(s, "ftp=", 4)) {
         char *tok = s;
         char *found = NULL;
         while (tok && *tok) {
@@ -1449,7 +1470,8 @@ static int proxy_parse(const char *spec, const char *scheme, A7Proxy *p,
             if (semi) *semi = 0;
             if (eq && (!semi || eq < semi)) {
                 *eq = 0;
-                if (str_ieq(tok, scheme) || str_ieq(tok, "http") || str_ieq(tok, "https")) {
+                trim_inplace(tok);
+                if (str_ieq(tok, scheme)) {
                     found = eq + 1;
                     break;
                 }
@@ -1457,12 +1479,17 @@ static int proxy_parse(const char *spec, const char *scheme, A7Proxy *p,
             if (!semi) break;
             tok = semi + 1;
         }
-        if (found) s = found;
-        else {
-            /* нет подходящей схемы — берём первый элемент как есть */
-            char *semi = strchr(s, ';');
-            if (semi) *semi = 0;
+        if (!found) {
+            s_copy(err, errlen, "Для этой схемы прокси не задан.");
+            return -1;
         }
+        s = found;
+        trim_inplace(s);
+    }
+    if (str_ineq_n(s, "http://", 7)) s += 7;
+    else if (strstr(s, "://")) {
+        s_copy(err, errlen, "Укажите HTTP-прокси в формате host:port.");
+        return -1;
     }
 
     at = strrchr(s, '@');
@@ -1489,7 +1516,8 @@ static int proxy_parse(const char *spec, const char *scheme, A7Proxy *p,
     } else {
         colon = strrchr(s, ':');
         if (colon && strchr(colon + 1, ':') == NULL) {
-            if (!is_digits(colon + 1)) {
+            if (!is_digits(colon + 1) || strlen(colon + 1) > 5 ||
+                atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) {
                 s_copy(err, errlen, "Некорректный порт прокси.");
                 return -1;
             }
@@ -1785,6 +1813,9 @@ static int build_request(Str *out, const A7Url *u, const char *method,
     return 0;
 }
 
+static int pick_public(const char *host, int port, char *out_proxy, size_t outlen,
+                       double deadline, volatile LONG *stop, NetProgressFn progress, void *ud);
+
 /* Один цикл «соединение + запрос + ответ». 1 = ответ получен, -1 = сетевая ошибка. */
 static int do_one(const A7Url *u, const char *method, const char *headers,
                   const char *body, size_t body_len, const NetRequest *req,
@@ -1806,54 +1837,53 @@ static int do_one(const A7Url *u, const char *method, const char *headers,
 
     if (redirect_loc && redirect_cap) redirect_loc[0] = 0;
 
-    conn_init(&c);
-    c.deadline = deadline;
-    c.stop = req->stop_flag;
     used[0] = 0;
     if (err && errlen) err[0] = 0;
 
-    if (req->proxy_mode == 2 && req->proxy && *req->proxy) {
-        if (proxy_parse(req->proxy, u->https ? "https" : "http", &px, err, errlen) != 0)
-            return -1;
-        use_proxy = 1;
-    } else if (req->proxy_mode == 0) {
-        if (proxy_system_get(u, &px, err, errlen) == 1) use_proxy = 1;
-    }
-
-    if (a7_connect(u, use_proxy ? &px : NULL, req->allow_bad_cert,
-                   req->progress, req->ud, &c, used, sizeof used, err, errlen) == 0) {
-        connected = 1;
-    } else if (req->public_proxy_fallback && !(req->stop_flag && *req->stop_flag)) {
+    /* Меняем маршрут только до отправки HTTP. Повторять POST после ответа
+     * нельзя: провайдер уже мог принять и оплатить запрос. */
+    int system_proxy = req->proxy_mode == 0 && proxy_system_get(u, &px, err, errlen) == 1;
+    RoutePlan plan = route_plan(req->proxy_mode, system_proxy, req->proxy && *req->proxy,
+                                req->public_proxy_fallback, u->https, host_is_local(u->host));
+    for (int i = 0; i < plan.count; ++i) {
+        Route route = plan.steps[i];
+        double now = now_ms();
         char spec[128];
-        prog(req->progress, req->ud,
-             "Прямое подключение не удалось — пробую публичные прокси ...");
-        if (net_public_proxy_pick(u->host, u->port, spec, sizeof spec, 6000,
-                                  req->progress, req->ud) == 1) {
-            conn_close(&c);
-            conn_init(&c);
+        if (req->stop_flag && *req->stop_flag) {
+            s_copy(err, errlen, "Остановлено пользователем.");
+            return -1;
+        }
+        if (now >= deadline) {
+            s_copy(err, errlen, "Превышено время ожидания.");
+            return -1;
+        }
+        via_public = route == ROUTE_PUBLIC;
+        use_proxy = route != ROUTE_DIRECT;
+        if (route == ROUTE_DIRECT && i)
+            prog(req->progress, req->ud, "Системный прокси недоступен. Пробую напрямую…");
+        if (route == ROUTE_CUSTOM) {
+            if (i) prog(req->progress, req->ud, "Пробую резервный прокси из настроек…");
+            if (proxy_parse(req->proxy, u->https ? "https" : "http", &px, err, errlen)) continue;
+        }
+        if (via_public) {
+            prog(req->progress, req->ud, "Проверяю публичные прокси…");
+            if (!pick_public(u->host, u->port, spec, sizeof spec, deadline, req->stop_flag,
+                             req->progress, req->ud)) break;
+            if (proxy_parse(spec, "https", &px, err, errlen)) break;
+        }
+        conn_init(&c);
+        c.stop = req->stop_flag;
+        c.deadline = now + (deadline - now) / (plan.count - i);
+        if (a7_connect(u, use_proxy ? &px : NULL, (via_public || i) ? 0 : req->allow_bad_cert,
+                       req->progress, req->ud, &c, used, sizeof used, err, errlen) == 0) {
             c.deadline = deadline;
-            c.stop = req->stop_flag;
-            if (proxy_parse(spec, u->https ? "https" : "http", &px, err, errlen) == 0) {
-                /* через публичный прокси сертификат проверяем всегда */
-                if (a7_connect(u, &px, 0, req->progress, req->ud, &c,
-                               used, sizeof used, err, errlen) == 0) {
-                    connected = 1;
-                    via_public = 1;
-                }
-            }
+            connected = 1;
+            break;
         }
-    }
-
-    if (!connected) {
         conn_close(&c);
-        if (req->public_proxy_fallback && err && errlen) {
-            Str t;
-            str_init(&t);
-            str_addz(&t, err);
-            str_addz(&t, " Публичные прокси тоже не помогли — "
-                         "похоже, доступ к узлу заблокирован на уровне сети.");
-            s_copy_str(err, errlen, &t);
-        }
+    }
+    if (!connected) {
+        if (req->stop_flag && *req->stop_flag) s_copy(err, errlen, "Остановлено пользователем.");
         return -1;
     }
 
@@ -2017,7 +2047,8 @@ int net_request(const NetRequest *req, NetResponse *out)
 
 /* ================= публичные прокси ================= */
 
-static int fetch_text(const char *url, Str *out, char *err, size_t errlen)
+static int fetch_text(const char *url, Str *out, char *err, size_t errlen,
+                      int timeout, volatile LONG *stop)
 {
     NetRequest r;
     NetResponse resp;
@@ -2026,7 +2057,8 @@ static int fetch_text(const char *url, Str *out, char *err, size_t errlen)
     memset(&r, 0, sizeof r);
     r.url = url;
     r.method = "GET";
-    r.timeout_ms = 25000;
+    r.timeout_ms = timeout;
+    r.stop_flag = stop;
     r.proxy_mode = 0;
     r.follow_redirects = 2;
 
@@ -2051,13 +2083,14 @@ static int fetch_text(const char *url, Str *out, char *err, size_t errlen)
     return ok;
 }
 
-static int proxy_list_add(char proxies[][128], int count, int max, const char *line)
+int proxy_list_add(char proxies[][128], int count, int max, const char *line)
 {
     char item[160];
     const char *s = line;
     char *colon;
     int i;
 
+    if (!line || !proxies || count < 0 || count >= max || strlen(line) >= sizeof item) return count;
     while (*s == ' ' || *s == '\t') s++;
     s_copy(item, sizeof item, s);
     trim_inplace(item);
@@ -2070,16 +2103,14 @@ static int proxy_list_add(char proxies[][128], int count, int max, const char *l
     /* комментарии и мусор */
     if (item[0] == '#' || item[0] == ';') return count;
     colon = strrchr(item, ':');
-    if (!colon) return count;
-    if (strchr(item, ' ')) return count;
-    if (strchr(colon + 1, ':')) return count;      /* IPv6 — пропускаем */
-    if (!is_digits(colon + 1)) return count;
+    if (!colon || colon == item || strlen(item) >= 128) return count;
+    if (strspn(item, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-") !=
+        (size_t)(colon - item)) return count;
+    if (!is_digits(colon + 1) || strlen(colon + 1) > 5) return count;
     {
         int p = atoi(colon + 1);
         if (p <= 0 || p > 65535) return count;
     }
-    *colon = 0;
-    if (item[0] == 0) return count;
 
     for (i = 0; i < count; i++)
         if (str_ieq(proxies[i], item)) return count;
@@ -2088,7 +2119,8 @@ static int proxy_list_add(char proxies[][128], int count, int max, const char *l
     return count + 1;
 }
 
-int net_public_proxies_fetch(char proxies[][128], int max, char *err, size_t errlen)
+static int fetch_proxies(char proxies[][128], int max, char *err, size_t errlen,
+                         double deadline, volatile LONG *stop)
 {
     static const char *sources[] = {
         "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
@@ -2111,7 +2143,10 @@ int net_public_proxies_fetch(char proxies[][128], int max, char *err, size_t err
         Str body;
         size_t p = 0;
         str_init(&body);
-        if (fetch_text(sources[i], &body, last_err, sizeof last_err) && body.data) {
+        int left = (int)(deadline - now_ms());
+        if (left <= 0 || (stop && *stop)) break;
+        if (fetch_text(sources[i], &body, last_err, sizeof last_err,
+                       left > 5000 ? 5000 : left, stop) && body.data) {
             while (p < body.len && count < max) {
                 size_t e = p;
                 char line[256];
@@ -2136,8 +2171,13 @@ int net_public_proxies_fetch(char proxies[][128], int max, char *err, size_t err
     return count;
 }
 
-static int proxy_try(const char *spec, const char *host, int port, int timeout_ms,
-                     NetProgressFn progress, void *ud)
+int net_public_proxies_fetch(char proxies[][128], int max, char *err, size_t errlen)
+{
+    return fetch_proxies(proxies, max, err, errlen, now_ms() + 15000, NULL);
+}
+
+static int proxy_try(const char *spec, const char *host, int port, double deadline,
+                     volatile LONG *stop, NetProgressFn progress, void *ud)
 {
     A7Proxy px;
     A7Url u;
@@ -2158,8 +2198,9 @@ static int proxy_try(const char *spec, const char *host, int port, int timeout_m
     }
 
     conn_init(&c);
-    c.deadline = now_ms() + (double)timeout_ms;
-    c.stop = NULL;
+    c.deadline = now_ms() + 6000;
+    if (c.deadline > deadline) c.deadline = deadline;
+    c.stop = stop;
 
     PROGF(progress, ud, "Проверяю публичный прокси %s:%d ...", px.host, px.port);
 
@@ -2175,7 +2216,14 @@ static int proxy_try(const char *spec, const char *host, int port, int timeout_m
 int net_public_proxy_pick(const char *host, int port, char *out_proxy, size_t outlen,
                           int timeout_ms, NetProgressFn progress, void *ud)
 {
-    static char cands[A7_MAX_PUB_PROXIES][128];
+    return pick_public(host, port, out_proxy, outlen, now_ms() + (timeout_ms > 0 ? timeout_ms : 6000),
+                       NULL, progress, ud);
+}
+
+static int pick_public(const char *host, int port, char *out_proxy, size_t outlen,
+                       double deadline, volatile LONG *stop, NetProgressFn progress, void *ud)
+{
+    char cands[A7_MAX_PUB_PROXIES][128];
     char cached[128];
     char err[512];
     int have_cached = 0;
@@ -2183,28 +2231,30 @@ int net_public_proxy_pick(const char *host, int port, char *out_proxy, size_t ou
 
     if (out_proxy && outlen) out_proxy[0] = 0;
     if (!host || !*host || port <= 0) return 0;
-    if (timeout_ms <= 0) timeout_ms = 6000;
+    if (host_is_local(host) || now_ms() >= deadline || (stop && *stop)) return 0;
 
     cached[0] = 0;
     pub_cache_get(cached, sizeof cached, &have_cached);
     if (have_cached) {
-        if (proxy_try(cached, host, port, timeout_ms, progress, ud) == 1) {
+        if (proxy_try(cached, host, port, deadline, stop, progress, ud) == 1) {
             s_copy(out_proxy, outlen, cached);
             return 1;
         }
+        if (stop && *stop) return 0;
         pub_cache_clear();
     }
 
-    n = net_public_proxies_fetch(cands, A7_MAX_PUB_PROXIES, err, sizeof err);
+    n = fetch_proxies(cands, A7_PUB_TRY_LIMIT, err, sizeof err, deadline, stop);
     if (n <= 0) {
         prog(progress, ud, "Список публичных прокси получить не удалось.");
         return 0;
     }
 
     for (i = 0; i < n && tried < A7_PUB_TRY_LIMIT; i++) {
+        if (now_ms() >= deadline || (stop && *stop)) return 0;
         if (have_cached && str_ieq(cands[i], cached)) continue;
         tried++;
-        if (proxy_try(cands[i], host, port, timeout_ms, progress, ud) == 1) {
+        if (proxy_try(cands[i], host, port, deadline, stop, progress, ud) == 1) {
             s_copy(out_proxy, outlen, cands[i]);
             pub_cache_set(cands[i]);
             return 1;
@@ -2491,35 +2541,6 @@ void net_probe(const char *url, Str *report, int *ok)
         }
         str_addline(report, "  HTTP: %s", resp.error[0] ? resp.error : "ответ не получен");
         net_response_free(&resp);
-    }
-
-    /* --- публичные прокси --- */
-    if (ok && !*ok) {
-        char spec[128];
-        str_addline(report, "  Публичные прокси: пробую найти рабочий для %s:%d ...",
-                    u.host, u.port);
-        if (net_public_proxy_pick(u.host, u.port, spec, sizeof spec, 6000, NULL, NULL) == 1) {
-            NetRequest r;
-            NetResponse resp;
-            str_addline(report, "  Публичный прокси найден: %s", spec);
-            memset(&r, 0, sizeof r);
-            r.url = url;
-            r.method = "GET";
-            r.timeout_ms = 25000;
-            r.proxy_mode = 2;
-            r.proxy = spec;
-            memset(&resp, 0, sizeof resp);
-            if (net_request(&r, &resp)) {
-                str_addline(report, "  HTTP через публичный прокси: статус %d (способ: %s)",
-                            resp.status, resp.used);
-                if (ok) *ok = 1;
-            } else {
-                str_addline(report, "  HTTP через публичный прокси: %s", resp.error);
-            }
-            net_response_free(&resp);
-        } else {
-            str_addline(report, "  Публичные прокси: рабочий не найден");
-        }
     }
 
     (void)tls_ok;

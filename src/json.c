@@ -330,7 +330,16 @@ JVal *json_parse(const char *text, size_t len, char *err, size_t errlen)
     JVal *v;
 
     if (err && errlen) err[0] = 0;
-    if (!text) { if (err && errlen) { memcpy(err, "нет текста", 10); } return NULL; }
+    if (!text) {
+        const char *m = "нет текста";
+        if (err && errlen) {
+            size_t n = strlen(m);
+            if (n >= errlen) n = errlen - 1;
+            memcpy(err, m, n);
+            err[n] = 0;
+        }
+        return NULL;
+    }
 
     ps.p = text;
     ps.end = text + len;

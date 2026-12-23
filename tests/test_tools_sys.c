@@ -11,6 +11,7 @@
 #include <string.h>
 
 static volatile LONG g_stop = 0;
+static int g_fail = 0;
 
 static int deny_confirm(const char *title, const char *text, void *ud)
 {
@@ -42,7 +43,7 @@ static void run_safe(const char *action, const char *json_args, size_t max_chars
     size_t n;
 
     printf("\n================ %s ================\n", action);
-    if (!d) { printf("НЕТ В ТАБЛИЦЕ!\n"); return; }
+    if (!d) { printf("НЕТ В ТАБЛИЦЕ!\n"); g_fail++; return; }
     printf("danger=%s usage=%s\n", d->danger, d->usage);
 
     if (d->desc) {
@@ -64,7 +65,7 @@ static void run_safe(const char *action, const char *json_args, size_t max_chars
     ctx.stop_flag = &g_stop;
 
     res = d->run(args, &ctx);
-    if (!res) { printf("РЕЗУЛЬТАТ: NULL\n"); }
+    if (!res) { printf("РЕЗУЛЬТАТ: NULL\n"); g_fail++; }
     else {
         n = strlen(res);
         printf("---- результат (%lu символов) ----\n", (unsigned long)n);
@@ -108,6 +109,7 @@ static void check_table(void)
         }
     }
     printf("Таблица: %s\n", ok ? "ОК" : "ЕСТЬ ПРОБЛЕМЫ");
+    if (!ok) g_fail++;
 }
 
 /* Проверка отказа: опасное действие при confirm == 0 должно вернуть отказ. */
@@ -174,6 +176,7 @@ static void check_deny(void)
     }
 
     printf("Проверка отказа: %s\n", ok ? "ОК" : "ЕСТЬ ПРОБЛЕМЫ");
+    if (!ok) g_fail++;
 }
 
 int main(void)
@@ -206,6 +209,8 @@ int main(void)
     run_safe("driver_detail", "{\"device_id\":\"НЕТ-ТАКОГО-УСТРОЙСТВА\"}", 2000);
 
     printf("\nГотово.\n");
+    if (g_fail) printf("ИТОГО: проблем %d\n", g_fail);
+    else printf("ИТОГО: ОК\n");
     log_close();
-    return 0;
+    return g_fail ? 1 : 0;
 }

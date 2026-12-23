@@ -16,7 +16,7 @@ typedef struct {
     size_t        body_len;
     int           timeout_ms;   /* общий таймаут; 0 = 60000 */
     int           proxy_mode;   /* 0 = авто, 1 = прямое, 2 = вручную */
-    const char   *proxy;        /* "host:port" для режима 2 */
+    const char   *proxy;        /* host:port: в авто резерв HTTPS, в ручном обязателен */
     int           allow_bad_cert; /* 1 = не проверять сертификат (только диагностика) */
     int           stream;       /* 1 = вызывать stream_cb для каждого куска тела ответа */
     NetStreamFn   stream_cb;

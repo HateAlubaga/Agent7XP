@@ -47,6 +47,11 @@ typedef struct {
     const char *proxy;
 } ApiProfile;
 
+typedef struct {
+    Agent *a;
+    int    approved;
+} ToolConfirmGate;
+
 struct Agent {
     HWND            hwnd;
     Config         *cfg;
@@ -58,6 +63,7 @@ struct Agent {
     size_t          hist_n;
     size_t          hist_cap;
     char           *pending;
+    AgentConfirmReq *confirms;
 };
 
 /* ---------------- события в окно ---------------- */
@@ -92,50 +98,87 @@ static void net_progress(const char *stage, void *ud)
     post_text((Agent *)ud, AE_STATUS, stage);
 }
 
-static void tool_progress(const char *msg, void *ud)
+static void agent_confirm_release(AgentConfirmReq *req)
 {
-    post_text((Agent *)ud, AE_STATUS, msg);
+    Agent *a;
+    AgentConfirmReq **p;
+
+    if (!req || InterlockedDecrement(&req->refs) != 0) return;
+    a = (Agent *)req->owner;
+    if (a) {
+        EnterCriticalSection(&a->cs);
+        p = &a->confirms;
+        while (*p && *p != req) p = &(*p)->next;
+        if (*p == req) *p = req->next;
+        LeaveCriticalSection(&a->cs);
+    }
+    if (req->event) CloseHandle(req->event);
+    xfree(req->title);
+    xfree(req->text);
+    xfree(req);
 }
 
-/* Подтверждение опасного действия: спрашиваем у окна. */
-static int agent_confirm_cb(const char *title, const char *text, void *ud)
+void agent_confirm_complete(AgentConfirmReq *req, int approved)
 {
-    Agent *a = (Agent *)ud;
-    AgentConfirmReq *req;
-    DWORD w;
+    if (!req) return;
+    if (!req->cancelled) req->result = approved ? 1 : 0;
+    if (req->event) SetEvent(req->event);
+    agent_confirm_release(req);       /* ссылка окна; после этого req нельзя читать */
+}
 
-    if (!a || !a->hwnd) return 0;
+/* Подтверждение опасного действия: спрашиваем у окна. Запрос имеет отдельные
+ * ссылки рабочего потока и окна, поэтому отмена не создаёт UAF в queued message. */
+int agent_confirm_request(Agent *a, const char *title, const char *text)
+{
+    return a ? agent_confirm_local(a, title, text, &a->stop) : 0;
+}
+
+int agent_confirm_local(Agent *a, const char *title, const char *text, volatile LONG *stop)
+{
+    AgentConfirmReq *req;
+    HWND hwnd;
+    DWORD w;
+    int res = 0;
+
+    if (!a || !a->hwnd || !stop || *stop) return 0;
+    hwnd = a->hwnd;
 
     req = (AgentConfirmReq *)xcalloc(1, sizeof(*req));
     req->title = xstrdup(title ? title : "Подтверждение");
     req->text  = xstrdup(text ? text : "");
     req->event = CreateEventW(NULL, TRUE, FALSE, NULL);
     req->result = 0;
+    req->refs = 1;                    /* ссылка этого рабочего потока */
+    req->owner = a;
 
-    if (!req->event ||
-        !PostMessageW(a->hwnd, WM_APP_AGENT_CONFIRM, 0, (LPARAM)req)) {
-        if (req->event) CloseHandle(req->event);
+    if (!req->event) {
         xfree(req->title);
         xfree(req->text);
         xfree(req);
         return 0;
+    }
+
+    EnterCriticalSection(&a->cs);
+    req->next = a->confirms;
+    a->confirms = req;
+    LeaveCriticalSection(&a->cs);
+
+    InterlockedIncrement(&req->refs); /* ссылка queued window message */
+    if (*stop || !PostMessageW(hwnd, WM_APP_AGENT_CONFIRM, 0, (LPARAM)req)) {
+        InterlockedExchange(&req->cancelled, 1);
+        agent_confirm_complete(req, 0);
     }
 
     w = WaitForSingleObject(req->event, 600000);
-    if (w != WAIT_OBJECT_0) {
-        /* Окно не ответило. Структуру не освобождаем: её может ещё
-         * обработать окно, иначе получим обращение к освобождённой памяти. */
-        return 0;
-    }
+    if (w == WAIT_OBJECT_0 && !req->cancelled && !*stop) res = req->result;
+    if (w != WAIT_OBJECT_0) InterlockedExchange(&req->cancelled, 1);
+    agent_confirm_release(req);       /* ссылка рабочего потока */
+    return res;
+}
 
-    {
-        int res = req->result;
-        CloseHandle(req->event);
-        xfree(req->title);
-        xfree(req->text);
-        xfree(req);
-        return res;
-    }
+static int agent_confirm_cb(const char *title, const char *text, void *ud)
+{
+    return agent_confirm_request((Agent *)ud, title, text);
 }
 
 /* ---------------- история ---------------- */
@@ -608,18 +651,16 @@ static void call_stream_cb(const char *data, size_t len, void *ud)
 
 /* Добавляет профиль из записи хранилища. */
 static void add_profile_from_key(ApiProfile *out, int *n, int max,
-                                 const KeyEntry *k, const char *model_override,
-                                 Config *cfg)
+                                 const KeyEntry *k, Config *cfg)
 {
     if (*n >= max) return;
-    strncpy(out[*n].label, k->label, sizeof(out[*n].label) - 1);
-    out[*n].label[sizeof(out[*n].label) - 1] = 0;
+    _snprintf(out[*n].label, sizeof(out[*n].label), "%s", k->label);
     out[*n].url = (k->url[0]) ? k->url : cfg->api_url;
     out[*n].key = k->secret;
-    out[*n].model = model_override && *model_override
-                        ? model_override
-                        : ((k->model[0]) ? k->model : cfg->model);
-    out[*n].proxy_mode = k->proxy_mode;
+    out[*n].model = profile_model(cfg, k, cfg->active_tier);
+    /* KeyEntry.proxy_mode == 0 означает наследование, а не авто-подключение. */
+    out[*n].proxy_mode = (k->proxy_mode == 1 || k->proxy_mode == 2)
+                             ? k->proxy_mode : -1;
     out[*n].proxy = (k->proxy[0]) ? k->proxy : NULL;
     (*n)++;
 }
@@ -630,13 +671,17 @@ static void add_profile_from_key(ApiProfile *out, int *n, int max,
 static int build_profiles(Config *cfg, int tier_idx, ApiProfile *out, int max)
 {
     int n = 0;
-    int i, cnt;
+    int i, j, cnt;
+    int tier_retries;
     const Tier *t = NULL;
     const char *tier_model = NULL;
     const char *bk = builtin_key();
 
     if (tier_idx >= 0 && tier_idx < TIER_COUNT) t = &cfg->tiers[tier_idx];
     if (t && t->enabled && t->model[0]) tier_model = t->model;
+    tier_retries = (t && t->enabled) ? t->retries : 1;
+    if (tier_retries < 1) tier_retries = 1;
+    if (tier_retries > 5) tier_retries = 5;
 
     cnt = keys_count();
 
@@ -644,35 +689,52 @@ static int build_profiles(Config *cfg, int tier_idx, ApiProfile *out, int max)
     if (t && t->enabled && t->profile >= 0 && t->profile < cnt) {
         const KeyEntry *k = keys_at(t->profile);
         if (k && k->secret && *k->secret) {
-            int r = t->retries > 0 ? t->retries : 1;
-            int j;
-            if (r > 5) r = 5;
-            for (j = 0; j < r; j++)
-                add_profile_from_key(out, &n, max, k, tier_model, cfg);
+            for (j = 0; j < (!_stricmp(k->provider, "agent7xp") ? 1 : tier_retries); j++)
+                add_profile_from_key(out, &n, max, k, cfg);
         }
     }
 
-    /* 2) встроенный ключ */
+    /* 2) встроенный ключ. В auto-режиме retries применяются к первому
+     * автоматически выбранному кандидату, а не игнорируются. */
     if (bk && *bk && n < max) {
-        strncpy(out[n].label, "встроенный ключ", sizeof(out[n].label) - 1);
-        out[n].label[sizeof(out[n].label) - 1] = 0;
-        out[n].url = (builtin_key_url() && *builtin_key_url())
-                         ? builtin_key_url() : cfg->api_url;
-        out[n].key = bk;
-        out[n].model = tier_model ? tier_model : cfg->model;
-        out[n].proxy_mode = -1;
-        out[n].proxy = NULL;
-        n++;
+        int r = (t && t->enabled && n == 0) ? tier_retries : 1;
+        for (j = 0; j < r && n < max; j++) {
+            _snprintf(out[n].label, sizeof(out[n].label), "%s", "встроенный ключ");
+            out[n].url = (builtin_key_url() && *builtin_key_url())
+                             ? builtin_key_url() : cfg->api_url;
+            out[n].key = bk;
+            out[n].model = tier_model ? tier_model : cfg->model;
+            out[n].proxy_mode = -1;
+            out[n].proxy = NULL;
+            n++;
+        }
     }
 
     /* 3) остальные профили — по одному разу */
     for (i = 0; i < cnt && n < max; i++) {
         const KeyEntry *k = keys_at(i);
+        int r, j;
         if (!k || !k->secret || !*k->secret) continue;
         if (t && t->enabled && t->profile == i) continue;   /* уже добавлен выше */
-        add_profile_from_key(out, &n, max, k, NULL, cfg);
+        r = (t && t->enabled && n == 0) ? tier_retries : 1;
+        if (!_stricmp(k->provider, "agent7xp")) r = 1;
+        for (j = 0; j < r && n < max; j++)
+            add_profile_from_key(out, &n, max, k, cfg);
     }
     return n;
+}
+
+static int effective_proxy_mode(int profile_mode, const Config *cfg)
+{
+    if (profile_mode == 1 || profile_mode == 2) return profile_mode;
+    return cfg ? cfg->proxy_mode : 0;
+}
+
+static const char *effective_proxy(int profile_mode, const char *profile_proxy,
+                                   const Config *cfg)
+{
+    if (profile_mode == 2 && profile_proxy && *profile_proxy) return profile_proxy;
+    return (cfg && cfg->proxy[0]) ? cfg->proxy : NULL;
 }
 
 static char *build_headers(const char *key)
@@ -683,6 +745,13 @@ static char *build_headers(const char *key)
     str_addz(&h, "Accept: application/json\r\n");
     str_addf(&h, "Authorization: Bearer %s\r\n", key ? key : "");
     return str_take(&h);
+}
+
+static void free_headers(char *headers)
+{
+    if (!headers) return;
+    secure_zero(headers, strlen(headers));
+    xfree(headers);
 }
 
 /* Извлекает текст ответа из обычного (не потокового) JSON-ответа. */
@@ -757,9 +826,8 @@ static char *api_call_once(Agent *a, const ApiProfile *pf, const char *body,
     req.body = body;
     req.body_len = strlen(body);
     req.timeout_ms = API_TIMEOUT_MS;
-    req.proxy_mode = (pf->proxy_mode >= 0) ? pf->proxy_mode : a->cfg->proxy_mode;
-    req.proxy = (pf->proxy && *pf->proxy) ? pf->proxy
-                                          : (a->cfg->proxy[0] ? a->cfg->proxy : NULL);
+    req.proxy_mode = effective_proxy_mode(pf->proxy_mode, a->cfg);
+    req.proxy = effective_proxy(pf->proxy_mode, pf->proxy, a->cfg);
     req.allow_bad_cert = a->cfg->allow_bad_cert;
     req.stream = a->cfg->stream ? 1 : 0;
     req.stream_cb = call_stream_cb;
@@ -770,7 +838,7 @@ static char *api_call_once(Agent *a, const ApiProfile *pf, const char *body,
 
     if (!net_request(&req, &resp)) {
         _snprintf(err, errlen, "%s", resp.error[0] ? resp.error : "сеть недоступна");
-        xfree(headers);
+        free_headers(headers);
         net_response_free(&resp);
         return NULL;
     }
@@ -780,7 +848,7 @@ static char *api_call_once(Agent *a, const ApiProfile *pf, const char *body,
         _snprintf(err, errlen, "HTTP %d: %s", resp.status,
                   emsg ? emsg : "сервер вернул ошибку");
         xfree(emsg);
-        xfree(headers);
+        free_headers(headers);
         net_response_free(&resp);
         return NULL;
     }
@@ -807,10 +875,10 @@ static char *api_call_once(Agent *a, const ApiProfile *pf, const char *body,
     }
 
     if (content && resp.used[0] && strstr(resp.used, "прокси")) {
-        post_fmt(a, AE_INFO, "Соединение: %s", resp.used);
+        post_fmt(a, AE_STATUS, "Соединение: %s", resp.used);
     }
 
-    xfree(headers);
+    free_headers(headers);
     net_response_free(&resp);
     return content;
 }
@@ -855,7 +923,7 @@ static char *api_call(Agent *a, TurnMsg *msgs, size_t n, char *err, size_t errle
 
         if (content) {
             if (i > 0) {
-                post_fmt(a, AE_INFO, "Сработал профиль «%s».", profiles[i].label);
+                post_fmt(a, AE_STATUS, "Сработал профиль «%s».", profiles[i].label);
             }
             if (out_emitted) *out_emitted = cc.emit;
             if (out_used) *out_used = profiles[i];
@@ -969,9 +1037,67 @@ static int parse_action(const char *reply, ParsedAction *out, char *err, size_t 
     return 1;
 }
 
+static int configured_max_steps(const Config *cfg)
+{
+    int max_steps = cfg->max_steps;
+    if (cfg->active_tier >= 0 && cfg->active_tier < TIER_COUNT) {
+        const Tier *t = &cfg->tiers[cfg->active_tier];
+        if (t->enabled && t->max_steps > 0) max_steps = t->max_steps;
+    }
+    if (max_steps < 1) max_steps = 1;
+    if (max_steps > MAX_STEPS_LIMIT) max_steps = MAX_STEPS_LIMIT;
+    return max_steps;
+}
+
+static int tool_confirm_gate_cb(const char *title, const char *text, void *ud)
+{
+    ToolConfirmGate *gate = (ToolConfirmGate *)ud;
+    (void)title;
+    (void)text;
+    /* Центральное решение уже принято в execute_tool_action(). Внутренний
+     * обработчик получает только это решение и не открывает второй диалог. */
+    return gate && gate->approved;
+}
+
+static void tool_gate_progress(const char *msg, void *ud)
+{
+    ToolConfirmGate *gate = (ToolConfirmGate *)ud;
+    if (gate) post_text(gate->a, AE_STATUS, msg);
+}
+
+static char *execute_tool_action(Agent *a, const char *action, JVal *args,
+                                 const char *desc)
+{
+    ToolConfirmGate gate;
+    ToolCtx ctx;
+    int dangerous = tool_is_dangerous(action);
+
+    if (dangerous && a->cfg->confirm) {
+        Str q;
+        int approved;
+        str_init(&q);
+        str_addf(&q, "Агент хочет выполнить действие:\n\n%s\n\nРазрешить?",
+                 desc ? desc : action);
+        approved = agent_confirm_cb("Подтверждение действия",
+                                    q.data ? q.data : "", a);
+        str_free(&q);
+        if (!approved) return xstrdup("Пользователь отклонил действие.");
+    }
+
+    memset(&gate, 0, sizeof(gate));
+    gate.a = a;
+    gate.approved = dangerous ? 1 : 0;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.confirm = tool_confirm_gate_cb;
+    ctx.progress = tool_gate_progress;
+    ctx.ud = &gate;
+    ctx.stop_flag = &a->stop;
+    return tool_execute(action, args, &ctx);
+}
+
 /* ---------------- цикл решения задачи ---------------- */
 
-static void run_turn(Agent *a, const char *user_text)
+static void run_turn(Agent *a, const char *user_text, char *status, size_t capacity)
 {
     TurnMsg *msgs = NULL;
     size_t n = 0, cap = 0;
@@ -981,17 +1107,10 @@ static void run_turn(Agent *a, const char *user_text)
     int max_steps;
     int step;
     int finished = 0;
-    int reported = 0;
     char err[1024];
 
     err[0] = 0;
-    max_steps = a->cfg->max_steps;
-    if (a->cfg->active_tier >= 0 && a->cfg->active_tier < TIER_COUNT) {
-        const Tier *t = &a->cfg->tiers[a->cfg->active_tier];
-        if (t->max_steps > 0) max_steps = t->max_steps;
-    }
-    if (max_steps < 1) max_steps = 1;
-    if (max_steps > MAX_STEPS_LIMIT) max_steps = MAX_STEPS_LIMIT;
+    max_steps = configured_max_steps(a->cfg);
 
     sys_prompt = build_system_prompt();
     turn_add(&msgs, &n, &cap, "system", sys_prompt);
@@ -1029,14 +1148,13 @@ static void run_turn(Agent *a, const char *user_text)
             break;
         }
 
-        if (!reported) {
+        {
             const Tier *t = (a->cfg->active_tier >= 0 && a->cfg->active_tier < TIER_COUNT)
                                 ? &a->cfg->tiers[a->cfg->active_tier] : NULL;
-            post_fmt(a, AE_INFO, "Режим: %s · модель: %s%s",
+            _snprintf(status, capacity, "%s · %s · %s",
                      (t && t->name[0]) ? t->name : "авто",
-                     used.model ? used.model : a->cfg->model,
-                     (used.label[0]) ? "" : "");
-            reported = 1;
+                     used.label, used.model ? used.model : a->cfg->model);
+            status[capacity-1] = 0;
         }
 
         perr[0] = 0;
@@ -1101,33 +1219,11 @@ static void run_turn(Agent *a, const char *user_text)
         {
             char *desc = tool_describe(pa.action, pa.args);
             char *result = NULL;
-            ToolCtx ctx;
-            int dangerous = tool_is_dangerous(pa.action);
 
             if (emitted) post_text(a, AE_ANSWER_END, "");
             post_fmt(a, AE_TOOL, "%s", desc ? desc : pa.action);
-
-            memset(&ctx, 0, sizeof(ctx));
-            ctx.confirm = agent_confirm_cb;
-            ctx.progress = tool_progress;
-            ctx.ud = a;
-            ctx.stop_flag = &a->stop;
-
-            if (dangerous && a->cfg->confirm) {
-                Str q;
-                str_init(&q);
-                str_addf(&q, "Агент хочет выполнить действие:\n\n%s\n\nРазрешить?",
-                         desc ? desc : pa.action);
-                if (!agent_confirm_cb("Подтверждение действия", q.data ? q.data : "", a)) {
-                    result = xstrdup("Пользователь отклонил действие.");
-                }
-                str_free(&q);
-            }
-
-            if (!result) {
-                post_text(a, AE_STATUS, desc ? desc : "Выполняю…");
-                result = tool_execute(pa.action, pa.args, &ctx);
-            }
+            post_text(a, AE_STATUS, desc ? desc : "Выполняю…");
+            result = execute_tool_action(a, pa.action, pa.args, desc);
 
             if (result) {
                 /* в чат — сокращённо, в контекст модели — тоже с ограничением */
@@ -1169,6 +1265,7 @@ static void run_turn(Agent *a, const char *user_text)
     }
 
     turn_free(msgs, n);
+    if (!finished) status[0] = 0;
     xfree(sys_prompt);
 }
 
@@ -1178,6 +1275,7 @@ static DWORD WINAPI agent_thread(LPVOID param)
 {
     Agent *a = (Agent *)param;
     char *task;
+    char status[512] = "";
 
     EnterCriticalSection(&a->cs);
     task = a->pending;
@@ -1185,13 +1283,12 @@ static DWORD WINAPI agent_thread(LPVOID param)
     LeaveCriticalSection(&a->cs);
 
     if (task) {
-        log_msg("задача: %.200s", task);
-        run_turn(a, task);
+        run_turn(a, task, status, sizeof(status));
         xfree(task);
     }
 
     InterlockedExchange(&a->busy, 0);
-    post_text(a, AE_DONE, NULL);
+    post_text(a, AE_DONE, status[0] ? status : NULL);
     return 0;
 }
 
@@ -1216,11 +1313,21 @@ void agent_set_hwnd(Agent *a, HWND hwnd)
 void agent_destroy(Agent *a)
 {
     if (!a) return;
+    a->hwnd = NULL;
     agent_stop(a);
     if (a->thread) {
-        if (WaitForSingleObject(a->thread, 3000) == WAIT_TIMEOUT)
-            TerminateThread(a->thread, 1);
+        /* Принудительное завершение оставляет CS/TLS/сокеты в неизвестном
+         * состоянии. stop_flag отменяет сетевые операции и подтверждения;
+         * дожидаемся естественного выхода перед освобождением Agent. */
+        WaitForSingleObject(a->thread, INFINITE);
         CloseHandle(a->thread);
+        a->thread = NULL;
+    }
+    /* После завершения worker'ов здесь могут остаться только ссылки окна на
+     * отменённые queued confirmations. Главный message loop уже завершён. */
+    while (a->confirms) {
+        InterlockedExchange(&a->confirms->cancelled, 1);
+        agent_confirm_release(a->confirms);
     }
     agent_clear_history(a);
     xfree(a->hist);
@@ -1243,6 +1350,14 @@ int agent_submit(Agent *a, const char *user_text_utf8)
     if (!a || !user_text_utf8 || !*user_text_utf8) return 0;
     if (agent_busy(a)) return 0;
 
+    /* busy снимается непосредственно перед выходом старого потока. Дожидаемся
+     * его полностью, чтобы handle всегда описывал единственный живой worker. */
+    if (a->thread) {
+        WaitForSingleObject(a->thread, INFINITE);
+        CloseHandle(a->thread);
+        a->thread = NULL;
+    }
+
     EnterCriticalSection(&a->cs);
     xfree(a->pending);
     a->pending = xstrdup(user_text_utf8);
@@ -1254,23 +1369,42 @@ int agent_submit(Agent *a, const char *user_text_utf8)
     h = CreateThread(NULL, 0, agent_thread, a, 0, &tid);
     if (!h) {
         InterlockedExchange(&a->busy, 0);
+        EnterCriticalSection(&a->cs);
+        xfree(a->pending);
+        a->pending = NULL;
+        LeaveCriticalSection(&a->cs);
         return 0;
     }
-    if (a->thread) CloseHandle(a->thread);
     a->thread = h;
     return 1;
 }
 
 void agent_stop(Agent *a)
 {
+    AgentConfirmReq *req;
     if (!a) return;
     InterlockedExchange(&a->stop, 1);
+    EnterCriticalSection(&a->cs);
+    for (req = a->confirms; req; req = req->next) {
+        InterlockedExchange(&req->cancelled, 1);
+        if (req->event) SetEvent(req->event);
+    }
+    LeaveCriticalSection(&a->cs);
 }
 
 /* ---------------- проверки для окна настроек ---------------- */
 
 int agent_test_connection(const char *url, const char *key, const char *model,
                           char *err, size_t errlen)
+{
+    return agent_test_connection_ex(url, key, model, NULL, 0, NULL, NULL,
+                                    err, errlen);
+}
+
+int agent_test_connection_ex(const char *url, const char *key, const char *model,
+                             const Config *cfg, int profile_proxy_mode,
+                             const char *profile_proxy, volatile LONG *stop_flag,
+                             char *err, size_t errlen)
 {
     NetRequest req;
     NetResponse resp;
@@ -1300,8 +1434,11 @@ int agent_test_connection(const char *url, const char *key, const char *model,
     req.body = body.data;
     req.body_len = body.len;
     req.timeout_ms = 30000;
-    req.proxy_mode = 0;
-    req.allow_bad_cert = 0;
+    req.proxy_mode = effective_proxy_mode(profile_proxy_mode, cfg);
+    req.proxy = effective_proxy(profile_proxy_mode, profile_proxy, cfg);
+    req.allow_bad_cert = cfg ? cfg->allow_bad_cert : 0;
+    req.public_proxy_fallback = cfg ? cfg->proxy_public_fallback : 0;
+    req.stop_flag = stop_flag;
 
     if (!net_request(&req, &resp)) {
         if (err && errlen) _snprintf(err, errlen, "%s", resp.error[0] ? resp.error : "сеть недоступна");
@@ -1317,7 +1454,7 @@ int agent_test_connection(const char *url, const char *key, const char *model,
                       resp.elapsed_ms);
     }
 
-    xfree(headers);
+    free_headers(headers);
     str_free(&body);
     net_response_free(&resp);
     return ok;
@@ -1354,7 +1491,7 @@ char *agent_list_models(const char *models_url, const char *key,
 
     if (!net_request(&req, &resp)) {
         if (err && errlen) _snprintf(err, errlen, "%s", resp.error[0] ? resp.error : "сеть недоступна");
-        xfree(headers);
+        free_headers(headers);
         net_response_free(&resp);
         str_free(&out);
         return NULL;
@@ -1363,7 +1500,7 @@ char *agent_list_models(const char *models_url, const char *key,
         char *emsg = extract_error_message(resp.body);
         if (err && errlen) _snprintf(err, errlen, "HTTP %d: %s", resp.status, emsg ? emsg : "ошибка");
         xfree(emsg);
-        xfree(headers);
+        free_headers(headers);
         net_response_free(&resp);
         str_free(&out);
         return NULL;
@@ -1371,7 +1508,7 @@ char *agent_list_models(const char *models_url, const char *key,
 
     root = json_parse_str(resp.body ? resp.body : "", err, errlen);
     if (!root) {
-        xfree(headers);
+        free_headers(headers);
         net_response_free(&resp);
         str_free(&out);
         return NULL;
@@ -1388,7 +1525,7 @@ char *agent_list_models(const char *models_url, const char *key,
         }
     }
     json_free(root);
-    xfree(headers);
+    free_headers(headers);
     net_response_free(&resp);
 
     if (out.len == 0) {

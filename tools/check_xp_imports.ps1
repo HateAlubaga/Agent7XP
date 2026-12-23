@@ -45,8 +45,8 @@ if ($headerText -match '(?m)^MajorSubsystemVersion\s+(\d+)\s*$') { $major = [int
 if ($headerText -match '(?m)^MinorSubsystemVersion\s+(\d+)\s*$') { $minor = [int]$Matches[1] }
 if ($major -lt 0 -or $minor -lt 0) {
     Add-Failure 'Subsystem version was not found.'
-} elseif ($major -lt 5 -or ($major -eq 5 -and $minor -lt 1)) {
-    Add-Failure "Subsystem must be 5.1 or newer for this release; got $major.$minor."
+} elseif ($major -ne 5 -or $minor -ne 1) {
+    Add-Failure "Expected subsystem 5.1 for this XP release; got $major.$minor."
 }
 
 $subsystem = -1
@@ -87,7 +87,7 @@ $badApiNames = @(
     'GetSystemTimePreciseAsFileTime','GetOverlappedResultEx','SetThreadStackGuarantee',
     'GetThreadId','GetProcessIdOfThread'
 )
-$badApiPattern = '(?m)^\s*[0-9A-Fa-f]+\s+<none>\s+\d+\s+(?:' + ($badApiNames -join '|') + ')\s*$'
+$badApiPattern = '(?m)^\s*[0-9A-Fa-f]+\s+(?:<none>\s+)?\d+\s+(?:' + ($badApiNames -join '|') + ')\s*$'
 $badMatches = [regex]::Matches($headerText, $badApiPattern)
 foreach ($m in $badMatches) {
     $name = ($m.Value -split '\s+')[-1]

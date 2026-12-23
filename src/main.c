@@ -3,12 +3,10 @@
 #include <windows.h>
 #include <objbase.h>
 #include <commctrl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "app.h"
 #include "cfg.h"
+#include "net.h"
 #include "ui.h"
 #include "agent.h"
 #include "util.h"
@@ -18,54 +16,60 @@ int main(void)
     Config cfg;
     UI *ui = NULL;
     MSG msg = {0};
+    HRESULT com_hr;
+    int com_ok;
+    int rc = 0;
 
     FreeConsole(); /* консоль не нужна при запуске из Проводника */
 
-    { FILE *lg = fopen("C:\\Users\\Admin\\AppData\\Local\\Temp\\a7_main.log", "a");
-      if (lg) { SYSTEMTIME st; GetLocalTime(&st); fprintf(lg, "[%02d:%02d:%02d] main pid=%lu\n", st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId()); fclose(lg); } }
-
-    if (CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) != S_OK) {
-        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    com_ok = SUCCEEDED(com_hr);
+    if (!com_ok) {
+        com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        com_ok = SUCCEEDED(com_hr);
     }
     InitCommonControls();
 
     log_init(NULL);
+    log_msg("Запуск Agent7XP, pid=%lu", (unsigned long)GetCurrentProcessId());
+    net_global_init();
 
     cfg_defaults(&cfg);
     cfg_load(&cfg);
     keys_init();
 
     ui = ui_create(GetModuleHandleW(NULL), &cfg, is_admin() ? 1 : 0);
-    { FILE *lg = fopen("C:\\Users\\Admin\\AppData\\Local\\Temp\\a7_main.log", "a");
-      if (lg) { fprintf(lg, "ui_create=%p hwnd=%p\n", (void*)ui, ui ? (void*)ui_hwnd(ui) : NULL); fclose(lg); } }
     if (!ui) {
+        log_msg("Не удалось создать главное окно");
         MessageBoxW(NULL, L"Не удалось создать окно.", L"Agent7XP", MB_OK | MB_ICONERROR);
-        return 1;
+        rc = 1;
+        goto done;
     }
     ui_show(ui, SW_SHOW);
 
     if (!cfg.first_run_done) {
         ui_add_message(ui, MSG_SYSTEM,
-                       "Добро пожаловать в Agent7XP. Это нативный ИИ-агент для диагностики и "
-                       "лечения ПК на Windows XP / 7 / 10 / 11.\n\n"
-                       "Если API-ключ ещё не задан - откройте «Настройки» → «Ключи» и добавьте его "
-                       "(или оставьте встроенный ключ по умолчанию).");
+                       "Что случилось с компьютером?\n\n"
+                       "Если пропал интернет, нажмите «Сеть». Если компьютер тормозит, начните с «Диагностики».\n"
+                       "Для чата подключите провайдера в «Настройках».");
         cfg.first_run_done = 1;
         cfg_save(&cfg);
     }
 
-    { FILE *lg = fopen("C:\\Users\\Admin\\AppData\\Local\\Temp\\a7_main.log", "a");
-      if (lg) { fprintf(lg, "loop start\n"); fclose(lg); } }
-
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (ui_handle_key(ui, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    rc = (int)msg.wParam;
 
+done:
     if (ui) ui_destroy(ui);
     keys_wipe();
+    net_global_free();
     log_close();
-    return (int)msg.wParam;
+    if (com_ok) CoUninitialize();
+    return rc;
 }
 
 /* Обёртка для сборки Windows-подсистемы (без консоли): entry WinMain → main(). */

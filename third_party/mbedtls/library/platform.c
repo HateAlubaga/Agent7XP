@@ -121,15 +121,17 @@ int mbedtls_platform_win32_vsnprintf(char *s, size_t n, const char *fmt, va_list
         return -1;
     }
 
-#if defined(_TRUNCATE)
-    ret = vsnprintf_s(s, n, _TRUNCATE, fmt, arg);
+    /* msvcrt.dll in Windows XP SP2 exports _vsnprintf, but not vsnprintf_s.
+     * Keep the old CRT's truncation semantics, while guaranteeing a terminator. */
+#if defined(_WIN32)
+    ret = _vsnprintf(s, n, fmt, arg);
 #else
     ret = vsnprintf(s, n, fmt, arg);
-    if (ret < 0 || (size_t) ret == n) {
+#endif
+    if (ret < 0 || (size_t) ret >= n) {
         s[n-1] = '\0';
         ret = -1;
     }
-#endif
 
     return ret;
 }

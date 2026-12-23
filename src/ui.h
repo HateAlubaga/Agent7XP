@@ -32,6 +32,7 @@ HWND  ui_hwnd(UI *u);
 void  ui_show(UI *u, int cmd_show);
 HINSTANCE ui_inst(UI *u);
 void  ui_apply_look(UI *u);
+int   ui_handle_key(UI *u, const MSG *msg);
 
 /* Добавить готовое сообщение в чат (UTF-8). */
 void  ui_add_message(UI *u, int kind, const char *text);

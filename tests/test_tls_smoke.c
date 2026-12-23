@@ -1,6 +1,10 @@
-/* Проверка TLS-стека: GET https://api.groq.com/openai/v1/models.
- * Ключ берётся из переменной окружения A7_GROQ_KEY (в исходники не попадает). */
+/* РУЧНАЯ диагностика TLS-стека: GET https://api.groq.com/openai/v1/models.
+ * НЕ входит в автоматический локальный прогон (нужен внешний доступ и ключ в
+ * A7_GROQ_KEY). Для офлайн-проверки используйте build/run_tests.ps1.
+ * ВНИМАНИЕ: VERIFY_OPTIONAL — этот файл не доказывает строгую проверку
+ * сертификата; production использует VERIFY_REQUIRED (см. net.c). */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>

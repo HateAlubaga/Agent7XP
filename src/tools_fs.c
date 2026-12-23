@@ -485,6 +485,8 @@ static char *desc_read(const JVal *args)
 }
 
 #define READ_LIMIT 8000
+/* Предел чтения с диска: не тянем в память гигабайтные логи. */
+#define READ_BYTES_LIMIT (512u * 1024u)
 
 /* Обрезать по границе символа UTF-8. */
 static size_t u8_cut(const char *s, size_t max)
@@ -496,15 +498,75 @@ static size_t u8_cut(const char *s, size_t max)
     return n;
 }
 
+/* Прочитать не более cap байт файла (одно чтение, без двойного чтения всего
+ * файла). Возвращает UTF-8 (malloc) либо NULL. */
+static char *read_text_capped(const wchar_t *path, size_t cap, size_t *out_len,
+                              unsigned __int64 *file_size, int *binary)
+{
+    HANDLE h;
+    DWORD size_lo, size_hi = 0, want, got = 0;
+    char *raw;
+    char *res;
+
+    if (out_len) *out_len = 0;
+    if (binary) *binary = 0;
+    if (file_size) *file_size = 0;
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    size_lo = GetFileSize(h, &size_hi);
+    if (size_lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
+        CloseHandle(h);
+        return NULL;
+    }
+    if (file_size) *file_size = ((unsigned __int64)size_hi << 32) | size_lo;
+
+    want = size_lo;
+    if ((unsigned __int64)want > cap) want = (DWORD)cap;
+    raw = (char *)xmalloc((size_t)want + 1);
+    if (want > 0) {
+        if (!ReadFile(h, raw, want, &got, NULL)) {
+            CloseHandle(h);
+            xfree(raw);
+            return NULL;
+        }
+    }
+    CloseHandle(h);
+    raw[got] = 0;
+
+    if (binary) {
+        size_t i, lim = got < 8192 ? got : 8192;
+        for (i = 0; i < lim; i++) {
+            if (raw[i] == 0) { *binary = 1; break; }
+        }
+    }
+    /* BOM UTF-8 */
+    if (got >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+        (unsigned char)raw[2] == 0xBF) {
+        memmove(raw, raw + 3, got - 3);
+        got -= 3;
+        raw[got] = 0;
+    }
+    if (u8_is_valid(raw, got)) {
+        res = raw;
+    } else {
+        res = cp_to_u8(raw, got, CP_ACP);
+        xfree(raw);
+    }
+    if (res && out_len) *out_len = strlen(res);
+    return res;
+}
+
 static char *t_read(const JVal *args, ToolCtx *ctx)
 {
     const char *p = arg_str(args, "path");
     wchar_t *wp;
     char *text;
-    char *raw;
     size_t n = 0;
+    size_t total;
     size_t cut;
     int binary = 0;
+    unsigned __int64 fsize = 0;
     Str s;
 
     if (!p || !*p) return xstrdup("Не указан путь (параметр path).");
@@ -515,17 +577,7 @@ static char *t_read(const JVal *args, ToolCtx *ctx)
         return xstrdup("Файл не найден.");
     }
 
-    /* Проверка на бинарное содержимое (нулевые байты). */
-    raw = file_read_raw(wp, &n);
-    if (raw) {
-        size_t i, lim = (n < 8192) ? n : 8192;
-        for (i = 0; i < lim; i++) {
-            if (raw[i] == 0) { binary = 1; break; }
-        }
-        xfree(raw);
-    }
-
-    text = file_read_u8(wp, &n);
+    text = read_text_capped(wp, READ_BYTES_LIMIT, &n, &fsize, &binary);
     xfree(wp);
     if (!text) return xstrdup("Не удалось прочитать файл.");
 
@@ -534,11 +586,12 @@ static char *t_read(const JVal *args, ToolCtx *ctx)
     if (binary) str_addz(&s, "ВНИМАНИЕ: файл похож на бинарный, содержимое может быть искажено.\n");
     str_addz(&s, "---- начало ----\n");
 
+    total = n;
     cut = u8_cut(text, READ_LIMIT);
     str_add(&s, text, cut);
-    if (cut < strlen(text))
-        str_addf(&s, "\n---- обрезано: показаны первые %lu из %lu символов ----",
-                 (unsigned long)cut, (unsigned long)strlen(text));
+    if (cut < total || fsize > n)
+        str_addf(&s, "\n---- обрезано: показано %lu символов, размер файла %llu байт ----",
+                 (unsigned long)cut, (unsigned long long)fsize);
     else
         str_addz(&s, "\n---- конец ----");
 
@@ -1186,7 +1239,18 @@ static char *t_type(const JVal *args, ToolCtx *ctx)
     if (!t || !*t) return xstrdup("Не указан текст (параметр text).");
 
     str_init(&q);
-    str_addf(&q, "Напечатать текст (%lu символов)?", (unsigned long)strlen(t));
+    /* Показываем сам текст: подтверждение по одному количеству символов
+     * не информирует пользователя о том, что реально будет введено. */
+    {
+        size_t tlen = strlen(t);
+        size_t show = u8_cut(t, 500);
+        char *head = (char *)xmalloc(show + 1);
+        memcpy(head, t, show);
+        head[show] = 0;
+        str_addf(&q, "Напечатать текст (%lu символов):\n«%s»", (unsigned long)tlen, head);
+        xfree(head);
+        if (show < tlen) str_addz(&q, "\n…(показана только первая часть текста)");
+    }
     if (!ask_confirm(ctx, "Ввод текста", q.data ? q.data : "")) {
         str_free(&q);
         return refuse();
@@ -1218,6 +1282,15 @@ static char *t_type(const JVal *args, ToolCtx *ctx)
             in[k * 2 + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
         }
         sent_now = SendInput((UINT)(chunk * 2), in, sizeof(INPUT));
+        if (sent_now != (UINT)(chunk * 2)) {
+            DWORD e = GetLastError();
+            xfree(wt);
+            str_init(&s);
+            str_addf(&s, "Не удалось отправить ввод: Windows приняла %u из %u событий "
+                         "(код %lu). Возможно, ввод заблокирован UIPI или другим процессом.",
+                     (unsigned)sent_now, (unsigned)(chunk * 2), (unsigned long)e);
+            return str_take(&s);
+        }
         sent += (int)sent_now;
         i += chunk;
         if (is_stopped(ctx)) break;
@@ -1226,8 +1299,11 @@ static char *t_type(const JVal *args, ToolCtx *ctx)
     xfree(wt);
 
     str_init(&s);
-    str_addf(&s, "Напечатано символов: %lu (отправлено событий ввода: %d).",
-             (unsigned long)n, sent);
+    if ((size_t)(sent / 2) < n)
+        str_addf(&s, "Отправлено символов: %lu из %lu (ввод прерван).",
+                 (unsigned long)(sent / 2), (unsigned long)n);
+    else
+        str_addf(&s, "Напечатано символов: %lu.", (unsigned long)n);
     return str_take(&s);
 }
 
@@ -1377,10 +1453,17 @@ static char *t_key(const JVal *args, ToolCtx *ctx)
         ni++;
     }
 
-    SendInput((UINT)ni, in, sizeof(INPUT));
-
-    str_init(&s);
-    str_addf(&s, "Комбинация нажата: %s", c);
+    {
+        UINT sent = SendInput((UINT)ni, in, sizeof(INPUT));
+        str_init(&s);
+        if (sent != (UINT)ni) {
+            str_addf(&s, "Не удалось нажать комбинацию «%s»: Windows приняла %u из %d "
+                         "событий (код %lu).",
+                     c, (unsigned)sent, ni, (unsigned long)GetLastError());
+        } else {
+            str_addf(&s, "Комбинация нажата: %s", c);
+        }
+    }
     return str_take(&s);
 }
 
