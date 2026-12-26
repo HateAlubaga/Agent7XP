@@ -46,8 +46,16 @@ const providerHint = id => ({ groq:'ключ; free-tier 10 req/мин (gpt-oss-1
 
 function applySlotValue(env, id, value){
   if (!id || !PROVIDER_IDS.includes(id)) return false;
-  const clear = String(value).trim() === '-' || String(value).startsWith('!');
-  const parts = String(value).split('|').map(s => s.trim());
+  const t = String(value).trim();
+  const clear = t === '-' || t.startsWith('!');
+  if ((id==='llm7'||id==='kilo') && !clear && (t==='1'||t==='0'||t==='on'||t==='off')){
+    const on = t==='1'||t==='on';
+    const ef = enableEnv(id);
+    if (ef) { if (on) env[ef]='1'; else delete env[ef]; }
+    appliedSet[id] = on ? '1' : '0';
+    return true;
+  }
+  const parts = t.split('|').map(s => s.trim());
   const key = clear ? '' : (parts[0] || '');
   const u = clear ? '' : (parts[1] || '');
   const md = clear ? '' : (parts[2] || '');
@@ -56,7 +64,7 @@ function applySlotValue(env, id, value){
   if (ue) { if (u) env[ue] = u; else delete env[ue]; }
   if (me && (md || clear)) { if (md) env[me] = md; else delete env[me]; }
   if (ef && key) env[ef] = '1';
-  if (clear) appliedSet[id] = ''; else appliedSet[id] = value;
+  appliedSet[id] = clear ? '' : t;
   return true;
 }
 
@@ -194,7 +202,8 @@ function snapshotOf(env){
       };
     }),
     chain: chainOf(env).map(t => ({ name:t.name, model:t.model, hasKey:!!t.key })),
-    order: chainOrder.slice()
+    order: chainOrder.slice(),
+    flags: { llm7: (env.ENABLE_LLM7==='1'), kilo: (env.ENABLE_KILO==='1') }
   };
 }
 
@@ -239,7 +248,8 @@ function configHtml(env, applied){
   <div class="row"><label>Провайдер</label><select id="pid">${opts}</select></div>
   <div class="row"><label>Ключ|адрес [|модель]</label><input id="kv" class="grow" placeholder="sk-xxx|https://api.example/v1/chat/completions"></div>
   <div class="row"><button type="button" class="pri" id="setkey">Задать ключ и адрес</button><span class="muted" style="font-size:11px">одно поле: сначала ключ, потом | и адрес, потом | и модель (если надо)</span></div>
-  <div class="row"><button type="button" class="pri" id="preset">Рекомендуемый порядок (РФ)</button><span class="muted" style="font-size:11px">кнопка впишет порядок, «Применить» сохранит</span></div>
+  <div class="row"><button type="button" class="pri" id="preset">Рекомендуемый порядок (РФ)</button><span class="muted" style="font-size:11px">впишет порядок, «Применить» сохранит</span></div>
+  <div class="row"><label style="font-size:12px"><input type="checkbox" id="flg-llm7" style="width:auto"> LLM7 (анонимный fallback)</label><label style="font-size:12px;margin-left:8px"><input type="checkbox" id="flg-kilo" style="width:auto"> Kilo (анонимный fallback)</label></div>
   <div id="pal"></div>
   <label style="margin-top:8px;font-size:12.5px">Поле очереди (id через запятую):<br><input id="cur" value="${htmlEscape(cur)}"></label>
   <div class="row"><button type="button" class="pri" id="apply">Применить очередь</button><button type="button" id="reset">Сбросить по умолчанию</button></div>
@@ -259,6 +269,7 @@ const q = tok ? '?token='+encodeURIComponent(tok) : '';
 const lnk = document.querySelector('a[href="/config.json"]'); if(lnk) lnk.href += q;
 window.__providers = ${JSON.stringify(snap.providers)};
 window.__chain = ${JSON.stringify(snap.chain)};
+window.__flags = ${JSON.stringify(snap.flags)};
 const cur = document.getElementById('cur');
 const list = document.getElementById('list');
 const pal = document.getElementById('pal');
@@ -282,6 +293,11 @@ document.getElementById('setkey').onclick = async () => {
 document.getElementById('apply').onclick = async () => { await send(cur.value); };
 document.getElementById('reset').onclick = () => { window.location.reload(); };
 document.getElementById('preset').onclick = setOrderFromPreset;
+function flagsToJSON(){ return {llm7:document.getElementById('flg-llm7').checked?'1':'0', kilo:document.getElementById('flg-kilo').checked?'1':'0'}; }
+async function toggleFlag(id, on){ const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:on?'1':'0'}})}); if(r.ok) await refresh(); else document.getElementById('ok').textContent = 'Ошибка '+r.status; }
+document.getElementById('flg-llm7').onchange = e => toggleFlag('llm7', e.target.checked);
+document.getElementById('flg-kilo').onchange = e => toggleFlag('kilo', e.target.checked);
+function syncFlags(){ const f = window.__flags||{}; document.getElementById('flg-llm7').checked = f.llm7===true||f.llm7==='1'; document.getElementById('flg-kilo').checked = f.kilo===true||f.kilo==='1'; }
 async function send(v){
   const ids = v.split(/[,\s]+/).filter(Boolean).join(',');
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:ids})});
@@ -295,10 +311,12 @@ async function refresh(){
   if(Array.isArray(j.order)) order = j.order;
   cur.value = order.join(', ');
   if(j.providers) window.__providers = j.providers;
-  if(j.chain){ const c = document.getElementById('chain'); if(c) c.innerHTML = (j.chain).map(t=>'<div class="li"><span class="idx">•</span><span class="nm"><b>'+t.name+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'с ключом':'без ключа (анонимно/пропуск)')+'</span></div>').join(''); }
+  if(j.chain){ const c = document.getElementById('chain'); if(c) c.innerHTML = (j.chain).map(t=>'<div class="li"><span class="idx">•</span><span class="nm"><b>'+esc(t.name)+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'с ключом':'без ключа (анонимно/пропуск)')+'</span></div>').join(''); }
+  if(j.flags) window.__flags = j.flags;
+  syncFlags();
   renderList();
 }
-document.addEventListener('DOMContentLoaded', renderList);
+document.addEventListener('DOMContentLoaded', () => { syncFlags(); renderList(); });
 </script></body></html>`;
 }
 
