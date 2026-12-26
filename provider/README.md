@@ -25,6 +25,12 @@
 | `GEMINI_KEY` | Ключ Google Gemini для OpenAI-совместимого API. |
 | `ENABLE_LLM7` | `1` для разрешения передачи контекста в LLM7 при сбое основных маршрутов. |
 | `ENABLE_KILO` | `1` для разрешения передачи контекста в Kilo при сбое предыдущих маршрутов. |
+| `GIGACHAT_KEY` | Ключ GigaChat (Сбер). OpenAI-совместимый endpoint `gigachat.devices.sberbank.ru`. Работает из РФ. При отсутствии маршрут пропускается. |
+| `GIGACHAT_MODEL` | Модель GigaChat, по умолчанию `GigaChat:latest`. |
+| `DEEPSEEK_KEY` | Ключ DeepSeek (`api.deepseek.com`). При отсутствии маршрут пропускается. |
+| `DEEPSEEK_MODEL` | Модель DeepSeek, по умолчанию `deepseek-chat`. |
+| `OPENROUTER_KEY` | Ключ OpenRouter. При отсутствии маршрут пропускается. |
+| `OPENROUTER_MODEL` | Модель OpenRouter, по умолчанию `openai/gpt-oss-120b`. |
 | `RPM` | Максимум запросов в минуту на токен, по умолчанию 12. Счётчик хранится в памяти одной реплики, сбрасывается при рестарте. |
 
 Нужен хотя бы один активный маршрут. Для LLM7 и Kilo по умолчанию запросы
@@ -40,13 +46,14 @@
 
 | Режим | Модель клиента | Порядок маршрутов |
 |---|---|---|
-| Быстро | `agent-fast` | Groq `openai/gpt-oss-20b` (оба ключа) → Surplus `openai-gpt-oss-20b` → AnyModel `ds/deepseek-v4-flash` → Gemini → LLM7 → Kilo |
-| Обычно | `agent-normal` | Groq `openai/gpt-oss-120b` (оба ключа) → Surplus `openai-gpt-oss-120b` → AnyModel `ds/deepseek-v4-flash` → Gemini → LLM7 → Kilo |
-| Тщательно | `agent-deep` | Surplus `openai-gpt-oss-120b` → Groq `openai/gpt-oss-120b` (оба ключа) → AnyModel `ds/deepseek-v4-flash` → Gemini → LLM7 → Kilo |
+| Быстро | `agent-fast` | Groq `openai/gpt-oss-20b` (оба ключа) → Surplus `openai-gpt-oss-20b` → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo |
+| Обычно | `agent-normal` | Groq `openai/gpt-oss-120b` (оба ключа) → Surplus `openai-gpt-oss-120b` → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo |
+| Тщательно | `agent-deep` | Surplus `openai-gpt-oss-120b` → Groq `openai/gpt-oss-120b` (оба ключа) → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo |
 
 Идентификаторы меняются через `SURPLUS_FAST`, `SURPLUS_DEEP`, `ANYMODEL_MODEL`,
-`GROQ_FAST`, `GROQ_DEEP`, `GEMINI_MODEL`, `LLM7_MODEL`, `KILO_MODEL`.
-Отсутствующий ключ просто убирает маршрут из цепочки.
+`GROQ_FAST`, `GROQ_DEEP`, `GEMINI_MODEL`, `GIGACHAT_MODEL`, `DEEPSEEK_MODEL`,
+`OPENROUTER_MODEL`, `LLM7_MODEL`, `KILO_MODEL`. Отсутствующий ключ просто убирает
+маршрут из цепочки (GigaChat/DeepSeek/OpenRouter добавляются при наличии ключа).
 После начала выдачи ответа переключения нет. На попытку отводится до 35 секунд,
 на все маршруты вместе — до 145 секунд.
 Вход ограничен 256 КиБ, ответ — 2048 токенов. Лимит запросов не является

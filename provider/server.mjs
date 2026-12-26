@@ -3,32 +3,55 @@ import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 
 function routes(env) {
-  const surplus = model => env.SURPLUS_KEY && {
-    name:'Surplus', url:'https://api.surplusintelligence.ai/v1/chat/completions',
-    key:env.SURPLUS_KEY, model
+  const mk = (n,u,model,key) => ({name:n,url:u,key:key||undefined,model});
+  const k1 = v => v ? [v] : [];
+  const ones = {
+    groq:     { n:'Groq',      u:'https://api.groq.com/openai/v1/chat/completions',
+      keys:[...new Set([env.GROQ_KEY_1,env.GROQ_KEY_2].filter(Boolean))] },
+    surplus:  { n:'Surplus',   u:'https://api.surplusintelligence.ai/v1/chat/completions',
+      keys:k1(env.SURPLUS_KEY) },
+    any:      { n:'AnyModel',  u:'https://anymodel.org/v1/chat/completions',
+      keys:k1(env.ANYMODEL_KEY) },
+    gemini:   { n:'Gemini',    u:'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      keys:k1(env.GEMINI_KEY) },
+    gigachat: { n:'GigaChat',  u:'https://gigachat.devices.sberbank.ru/api/v1/chat/completions',
+      keys:k1(env.GIGACHAT_KEY) },
+    deepseek: { n:'DeepSeek',  u:'https://api.deepseek.com/chat/completions',
+      keys:k1(env.DEEPSEEK_KEY) },
+    openrouter:{n:'OpenRouter',u:'https://openrouter.ai/api/v1/chat/completions',
+      keys:k1(env.OPENROUTER_KEY) },
+    llm7:     { n:'LLM7',      u:'https://api.llm7.io/v1/chat/completions',
+      ann:env.ENABLE_LLM7==='1', keys:k1(env.LLM7_KEY) },
+    kilo:     { n:'Kilo',      u:'https://ai-gateway.kilo.ai/api/v1/chat/completions',
+      ann:env.ENABLE_KILO==='1', keys:k1(env.KILO_KEY) }
   };
-  const any = env.ANYMODEL_KEY && {
-    name:'AnyModel', url:'https://anymodel.org/v1/chat/completions',
-    key:env.ANYMODEL_KEY, model:env.ANYMODEL_MODEL || 'ds/deepseek-v4-flash'
+  const mod = (id,tier) => {
+    if (id==='groq')    return tier==='fast' ? (env.GROQ_FAST||'openai/gpt-oss-20b') : (env.GROQ_DEEP||'openai/gpt-oss-120b');
+    if (id==='surplus') return tier==='fast' ? (env.SURPLUS_FAST||'openai-gpt-oss-20b') : (env.SURPLUS_DEEP||'openai-gpt-oss-120b');
+    if (id==='any')     return env.ANYMODEL_MODEL || 'ds/deepseek-v4-flash';
+    if (id==='gemini')  return env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
+    if (id==='gigachat')return env.GIGACHAT_MODEL || 'GigaChat:latest';
+    if (id==='deepseek')return env.DEEPSEEK_MODEL || 'deepseek-chat';
+    if (id==='openrouter')return env.OPENROUTER_MODEL || 'openai/gpt-oss-120b';
+    if (id==='llm7')    return env.LLM7_MODEL || 'default';
+    if (id==='kilo')    return env.KILO_MODEL || 'kilo-auto/free';
+    return 'default';
   };
-  const groq = model => [...new Set([env.GROQ_KEY_1,env.GROQ_KEY_2].filter(Boolean))]
-    .map(key=>({name:'Groq',url:'https://api.groq.com/openai/v1/chat/completions',key,model}));
-  const backup = [
-    env.GEMINI_KEY && {name:'Gemini',url:'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-      key:env.GEMINI_KEY,model:env.GEMINI_MODEL || 'gemini-3.1-flash-lite'},
-    env.ENABLE_LLM7 === '1' && {name:'LLM7', url:'https://api.llm7.io/v1/chat/completions',
-      key:env.LLM7_KEY, model:env.LLM7_MODEL || 'default'},
-    env.ENABLE_KILO === '1' && {name:'Kilo', url:'https://ai-gateway.kilo.ai/api/v1/chat/completions',
-      key:env.KILO_KEY, model:env.KILO_MODEL || 'kilo-auto/free'}
-  ];
-  const fast = surplus(env.SURPLUS_FAST || 'openai-gpt-oss-20b');
-  const deep = surplus(env.SURPLUS_DEEP || 'openai-gpt-oss-120b');
-  const quickGroq = groq(env.GROQ_FAST || 'openai/gpt-oss-20b');
-  const deepGroq = groq(env.GROQ_DEEP || 'openai/gpt-oss-120b');
+  const chain = (order,tier) => order.flatMap(id => {
+    const s = ones[id];
+    if (!s) return [];
+    if (s.keys.length) return s.keys.map(k => mk(s.n,s.u,mod(id,tier),k));
+    if (s.ann) return [mk(s.n,s.u,mod(id,tier),undefined)];
+    return [];
+  });
+  // Порядок «Быстро» и «Обычно»: Groq → Surplus → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo.
+  // «Тщательно»: Surplus первым (большая модель), дальше тот же хвост. Без ключа маршрут пропускается.
+  const fastOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','llm7','kilo'];
+  const deepOrder = ['surplus','groq','any','gemini','gigachat','deepseek','openrouter','llm7','kilo'];
   return new Map([
-    ['agent-fast', [...quickGroq, fast, any, ...backup].filter(Boolean)],
-    ['agent-normal', [...deepGroq, deep, any, ...backup].filter(Boolean)],
-    ['agent-deep', [deep, ...deepGroq, any, ...backup].filter(Boolean)]
+    ['agent-fast',   chain(fastOrder,'fast')],
+    ['agent-normal', chain(fastOrder,'normal')],
+    ['agent-deep',   chain(deepOrder,'deep')]
   ]);
 }
 
