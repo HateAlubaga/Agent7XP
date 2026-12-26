@@ -12,22 +12,49 @@ const baseOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openro
 const chainOrder = baseOrder.slice();
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
-function loadOrderFile(){
+function loadOrderFile(env){
   try {
     const j = JSON.parse(readFileSync(orderFile(),'utf8'));
     const list = Array.isArray(j.order) ? j.order : (Array.isArray(j.fast) ? j.fast : null);
-    if (list) { chainOrder.length = 0; chainOrder.push(...applyOrder(list)); return true; }
+    if (list) { chainOrder.length = 0; chainOrder.push(...applyOrder(list)); }
+    if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) applySlotValue(env, String(id), v);
+    return true;
   } catch {}
   return false;
 }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:chainOrder.slice()},null,2),'utf8'); return true; } catch { return false; } }
-loadOrderFile();
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:chainOrder.slice(), set:appliedSet},null,2),'utf8'); return true; } catch { return false; } }
+loadOrderFile(process.env);
+
+const appliedSet = {};
 
 export const keyEnv = id => ({
   groq:'GROQ_KEY_1 / GROQ_KEY_2', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
   gigachat:'GIGACHAT_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
   opencode:'OPENCODE_KEY', llm7:'ENABLE_LLM7=1', kilo:'ENABLE_KILO=1'
 })[id] || '';
+const keyOneEnv = id => ({ groq:'GROQ_KEY_1', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
+  gigachat:'GIGACHAT_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
+  opencode:'OPENCODE_KEY', llm7:'LLM7_KEY', kilo:'KILO_KEY' })[id] || '';
+const urlEnv = id => ({ groq:'GROQ_URL', surplus:'SURPLUS_URL', any:'ANYMODEL_URL', gemini:'GEMINI_URL',
+  gigachat:'GIGACHAT_URL', deepseek:'DEEPSEEK_URL', openrouter:'OPENROUTER_URL',
+  opencode:'OPENCODE_URL', llm7:'LLM7_URL', kilo:'KILO_URL' })[id] || '';
+const modelEnv = id => ({ groq:'GROQ_MODEL', surplus:'SURPLUS_MODEL', any:'ANYMODEL_MODEL', gemini:'GEMINI_MODEL',
+  gigachat:'GIGACHAT_MODEL', deepseek:'DEEPSEEK_MODEL', openrouter:'OPENROUTER_MODEL',
+  opencode:'OPENCODE_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL' })[id] || '';
+const enableEnv = id => ({ llm7:'ENABLE_LLM7', kilo:'ENABLE_KILO' })[id] || '';
+
+function applySlotValue(env, id, value){
+  if (!id || !PROVIDER_IDS.includes(id)) return false;
+  const parts = String(value).split('|').map(s => s.trim());
+  const key = parts[0] || '', u = parts[1] || '', md = parts[2] || '';
+  const ke = keyOneEnv(id), ue = urlEnv(id), me = modelEnv(id), ef = enableEnv(id);
+  if (ke && key) env[ke] = key;
+  if (ue) { if (u) env[ue] = u; else delete env[ue]; }
+  if (me && md) env[me] = md;
+  if (ef && key) env[ef] = '1';
+  appliedSet[id] = value;
+  return true;
+}
 
 function json(res, code, data) {
   res.writeHead(code, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
@@ -39,26 +66,27 @@ function mk(n,u,model,key,hdr){ return {name:n,url:u,key:key||undefined,model,hd
 const k1 = v => v ? [v] : [];
 
 function slotsOf(env){
+  const u = (id, def) => env[urlEnv(id)] || def;
   return {
-    groq:     { n:'Groq',      u:'https://api.groq.com/openai/v1/chat/completions',
+    groq:     { n:'Groq',      u:u('groq','https://api.groq.com/openai/v1/chat/completions'),
       keys:[...new Set([env.GROQ_KEY_1,env.GROQ_KEY_2].filter(Boolean))] },
-    surplus:  { n:'Surplus',   u:'https://api.surplusintelligence.ai/v1/chat/completions',
+    surplus:  { n:'Surplus',   u:u('surplus','https://api.surplusintelligence.ai/v1/chat/completions'),
       keys:k1(env.SURPLUS_KEY) },
-    any:      { n:'AnyModel',  u:'https://anymodel.org/v1/chat/completions',
+    any:      { n:'AnyModel',  u:u('any','https://anymodel.org/v1/chat/completions'),
       keys:k1(env.ANYMODEL_KEY) },
-    gemini:   { n:'Gemini',    u:'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    gemini:   { n:'Gemini',    u:u('gemini','https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'),
       keys:k1(env.GEMINI_KEY) },
-    gigachat: { n:'GigaChat',  u:'https://gigachat.devices.sberbank.ru/api/v1/chat/completions',
+    gigachat: { n:'GigaChat',  u:u('gigachat','https://gigachat.devices.sberbank.ru/api/v1/chat/completions'),
       keys:k1(env.GIGACHAT_KEY) },
-    deepseek: { n:'DeepSeek',  u:'https://api.deepseek.com/chat/completions',
+    deepseek: { n:'DeepSeek',  u:u('deepseek','https://api.deepseek.com/chat/completions'),
       keys:k1(env.DEEPSEEK_KEY) },
-    openrouter:{n:'OpenRouter',u:'https://openrouter.ai/api/v1/chat/completions',
+    openrouter:{n:'OpenRouter',u:u('openrouter','https://openrouter.ai/api/v1/chat/completions'),
       keys:k1(env.OPENROUTER_KEY) },
-    llm7:     { n:'LLM7',      u:'https://api.llm7.io/v1/chat/completions',
+    llm7:     { n:'LLM7',      u:u('llm7','https://api.llm7.io/v1/chat/completions'),
       ann:env.ENABLE_LLM7==='1', keys:k1(env.LLM7_KEY) },
-    kilo:     { n:'Kilo',      u:'https://ai-gateway.kilo.ai/api/v1/chat/completions',
+    kilo:     { n:'Kilo',      u:u('kilo','https://ai-gateway.kilo.ai/api/v1/chat/completions'),
       ann:env.ENABLE_KILO==='1', keys:k1(env.KILO_KEY) },
-    opencode: { n:'OpenCode',  u:'https://opencode.ai/zen/v1/chat/completions',
+    opencode: { n:'OpenCode',  u:u('opencode','https://opencode.ai/zen/v1/chat/completions'),
       keys:k1(env.OPENCODE_KEY),
       hdr:{
         'User-Agent':'opencode/latest/2.0.29/cli',
@@ -157,6 +185,7 @@ function snapshotOf(env){
         active: s.keys.length>0 || s.ann
       };
     }),
+    chain: chainOf(env).map(t => ({ name:t.name, model:t.model, hasKey:!!t.key })),
     order: chainOrder.slice()
   };
 }
@@ -165,6 +194,7 @@ function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;',
 
 function configHtml(env, applied){
   const snap = snapshotOf(env);
+  const opts = snap.providers.map(p => `<option value="${htmlEscape(p.id)}">${htmlEscape(p.name)}</option>`).join('');
   const pal = snap.providers.map(p => {
     const st = p.active ? `<b style="color:#1a7f37">● ${htmlEscape(p.name)}</b>` : `<span style="color:#b00">○ ${htmlEscape(p.name)}</span>`;
     return `<div class="slot ${p.active?'':'off'}" data-id="${htmlEscape(p.id)}">`+
@@ -172,45 +202,44 @@ function configHtml(env, applied){
       `<span class="env"><code>${htmlEscape(p.env)}</code></span>`+
       `<button type="button" data-add="${htmlEscape(p.id)}">в очередь</button></div>`;
   }).join('\n');
-  const list = snap.order.map((id,i) => {
-    const p = snap.providers.find(x=>x.id===id);
-    if(!p) return '';
-    const st = p.active ? 'активен' : 'пропуск (нет ключа/флага)';
-    return `<div class="li" data-id="${htmlEscape(id)}">`+
-      `<span class="idx">${i+1}.</span><span class="nm"><b>${htmlEscape(p.name)}</b> <small>${htmlEscape(p.model)}</small></span>`+
-      `<span class="st">${st}</span>`+
-      `<span class="ctl"><button type="button" data-act="up" data-i="${i}">▲</button>`+
-      `<button type="button" data-act="down" data-i="${i}">▼</button>`+
-      `<button type="button" data-act="del" data-i="${i}">✕</button></span></div>`;
-  }).join('\n');
+  const rlist = snap.chain.map(t => `<div class="li"><span class="idx">•</span><span class="nm"><b>${htmlEscape(t.name)}</b> <small>${htmlEscape(t.model)}</small></span><span class="st">${t.hasKey?'с ключом':'без ключа (анонимно/пропуск)'}</span></div>`).join('\n');
   const cur = snap.order.join(', ');
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Agent7XP — настройка провайдеров</title>
 <style>
  body{font-family:system-ui,sans-serif;margin:24px;color:#222;background:#fbfbfa}
  h1{font-size:19px} .muted{color:#666;font-size:12.5px}
  .cols{display:flex;gap:18px;margin-top:12px;flex-wrap:wrap}
- .col{flex:1 1 320px;min-width:300px;background:#fff;border:1px solid #e3e3e3;border-radius:8px;padding:12px 14px}
+ .col{flex:1 1 340px;min-width:320px;background:#fff;border:1px solid #e3e3e3;border-radius:8px;padding:12px 14px}
  .col h2{font-size:14px;margin:0 0 8px;color:#333}
  .slot,.li{display:flex;align-items:center;gap:8px;padding:6px 6px;border-bottom:1px solid #eee;flex-wrap:wrap}
  .slot.off{opacity:.55} .nm{flex:1 1 auto} .md{flex:1 1 auto;color:#777} .env{flex:1 1 120px;color:#999}
  button{font-size:12px;padding:3px 8px;margin:2px 3px 2px 0;cursor:pointer;border:1px solid #ccc;border-radius:4px;background:#f4f4f4}
  button.pri{background:#1a7f37;color:#fff;border-color:#1a7f37}
+ input[type=text],select{font-size:12px;padding:5px;margin:2px 4px 2px 0;border:1px solid #ccc;border-radius:4px;width:100%;box-sizing:border-box;font-family:ui-monospace,monospace}
+ .row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;align-items:center}
+ .row>label{flex:1 1 140px;font-size:12px;color:#555}
+ .grow{flex:2 1 200px}
  .li .idx{color:#999;min-width:18px} .li .nm{flex:2 1 180px} .li .st{font-size:11.5px;color:#8899a8;flex:1 1 120px}
- #cur{width:100%;font-size:12px;padding:6px;box-sizing:border-box;margin:6px 0;font-family:ui-monospace,monospace}
+ .chain{border:1px dashed #c5c5c5;border-radius:6px;padding:8px 8px;margin:8px 0;background:#fafafa}
+ #cur{font-size:12px;padding:6px;margin:6px 0;font-family:ui-monospace,monospace}
  #ok{color:#1a7f37;font-weight:600;font-size:13px}
 </style></head><body>
 <h1>Agent7XP — настройка провайдеров</h1>
-<p class="muted">Одна очередь на все режимы («Быстро/Обычно/Тщательно»). Слева — выбрать порядок, справа — смотреть, что реально пойдёт в ход. Без ключа/флага маршрут пропускается и не тратит попытку. Порядок в памяти до рестарта реплики; Railway Variables отсюда не перезаписываются.</p>
+<p class="muted">Одна очередь на все режимы («Быстро/Обычно/Тщательно»). Слева — пишешь ключ и адрес провайдера вместе и выбираешь очередь, справа — смотришь, что реально пойдёт в ход. Без ключа/флага маршрут пропускается и не тратит попытку.</p>
 <div class="cols">
  <div class="col"><h2>Очередь — выбрать</h2>
+  <div class="row"><label>Провайдер</label><select id="pid">${opts}</select></div>
+  <div class="row"><label>Ключ|адрес [|модель]</label><input id="kv" class="grow" placeholder="sk-xxx|https://api.example/v1/chat/completions"></div>
+  <div class="row"><button type="button" class="pri" id="setkey">Задать ключ и адрес</button><span class="muted" style="font-size:11px">одно поле: сначала ключ, потом | и адрес, потом | и модель (если надо)</span></div>
   <div id="pal">${pal}</div>
   <label style="margin-top:8px;font-size:12.5px">Поле очереди (id через запятую):<br><input id="cur" value="${htmlEscape(cur)}"></label>
-  <button type="button" class="pri" id="apply">Применить очередь</button>
-  <button type="button" id="reset">Сбросить по умолчанию</button>
+  <div class="row"><button type="button" class="pri" id="apply">Применить очередь</button><button type="button" id="reset">Сбросить по умолчанию</button></div>
  </div>
- <div class="col"><h2>Смотреть — что пойдёт в ход</h2>
-  <div id="list">${list}</div>
-  <p class="muted" id="resolv"></p>
+ <div class="col"><h2>Смотреть — что реально пойдёт в ход</h2>
+  <p class="muted" style="font-size:11.5px">Эффективная очередь: как шлюз пробует сейчас (после гейтинга ключа/флага и с адресами из env). Настройка — левая колонка.</p>
+  <div class="chain" id="chain">${rlist}</div>
+  <h2 style="margin:12px 0 6px">Настроенная очередь (переставить)</h2>
+  <div id="list"></div>
  </div>
 </div>
 <p><a href="/config.json" target="_blank">config.json (машиночитаемый)</a> &middot; /health — 200.</p>
@@ -219,12 +248,24 @@ function configHtml(env, applied){
 const tok = new URLSearchParams(location.search).get('token')||'';
 const q = tok ? '?token='+encodeURIComponent(tok) : '';
 const lnk = document.querySelector('a[href="/config.json"]'); if(lnk) lnk.href += q;
+window.__providers = ${JSON.stringify(snap.providers)};
+window.__chain = ${JSON.stringify(snap.chain)};
 const cur = document.getElementById('cur');
 const list = document.getElementById('list');
 let order = ${JSON.stringify(snap.order)};
-function render(){ list.innerHTML = order.map((id,i)=>{ const p = (window.__providers||[]).find(x=>x.id===id); if(!p)return ''; const st = p.active?'активен':'пропуск (нет ключа/флага)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">▲</button><button type="button" data-act="down" data-i="'+i+'">▼</button><button type="button" data-act="del" data-i="'+i+'">✕</button></span></div>'; }).join(''); }
-document.getElementById('pal').onclick = e => { const b=e.target.closest('button[data-add]'); if(!b)return; const id=b.dataset.add; if(!order.includes(id)){ order.push(id); cur.value = order.join(', '); render(); } };
-document.getElementById('list').onclick = e => { const b=e.target.closest('button[data-act]'); if(!b)return; const i=+b.dataset.i; const act=b.dataset.act; const id=order[i]; if(act==='del'){ order.splice(i,1); } else if(act==='up'&&i>0){ const t=order[i-1]; order[i-1]=order[i]; order[i]=t; } else if(act==='down'&&i<order.length-1){ const t=order[i+1]; order[i+1]=order[i]; order[i]=t; } else return; cur.value = order.join(', '); render(); };
+function renderList(){ list.innerHTML = (order.length?order:snapOrderDefault()).map((id,i)=>{ const p = window.__providers.find(x=>x.id===id); if(!p)return ''; const st = p.active?'активен':'пропуск (нет ключа/флага)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">▲</button><button type="button" data-act="down" data-i="'+i+'">▼</button><button type="button" data-act="del" data-i="'+i+'">✕</button></span></div>'; }).join(''); }
+function snapOrderDefault(){ return []; }
+document.getElementById('pal').onclick = e => { const b=e.target.closest('button[data-add]'); if(!b)return; const id=b.dataset.add; if(!order.includes(id)){ order.push(id); cur.value = order.join(', '); renderList(); } };
+document.getElementById('list').onclick = e => { const b=e.target.closest('button[data-act]'); if(!b)return; const i=+b.dataset.i; const act=b.dataset.act; if(act==='del'){ order.splice(i,1); } else if(act==='up'&&i>0){ const t=order[i-1]; order[i-1]=order[i]; order[i]=t; } else if(act==='down'&&i<order.length-1){ const t=order[i+1]; order[i+1]=order[i]; order[i]=t; } else return; cur.value = order.join(', '); renderList(); };
+document.getElementById('setkey').onclick = async () => {
+  const id = document.getElementById('pid').value;
+  const v = document.getElementById('kv').value.trim();
+  const ok = document.getElementById('ok');
+  if(!v){ ok.textContent = 'Пусто — введи ключ|адрес.'; return; }
+  const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:v}})});
+  ok.textContent = r.ok ? ('Задано для '+id+': '+v) : ('Ошибка '+r.status);
+  if(r.ok) await refresh();
+};
 document.getElementById('apply').onclick = async () => { await send(cur.value); };
 document.getElementById('reset').onclick = () => { window.location.reload(); };
 async function send(v){
@@ -232,9 +273,18 @@ async function send(v){
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:ids})});
   const ok = document.getElementById('ok');
   ok.textContent = r.ok ? ('Применено: '+ids) : ('Ошибка '+r.status);
-  if(r.ok){ try { const j = await (await fetch('/config.json'+q)).json(); order = j.order||order; cur.value = (j.order||[]).join(', '); render(); } catch{} }
+  if(r.ok) await refresh();
 }
-document.addEventListener('DOMContentLoaded', render);
+async function refresh(){
+  let j = {};
+  try { j = await (await fetch('/config.json'+q)).json(); } catch {}
+  if(Array.isArray(j.order)) order = j.order;
+  cur.value = order.join(', ');
+  if(j.providers) window.__providers = j.providers;
+  if(j.chain){ const c = document.getElementById('chain'); if(c) c.innerHTML = (j.chain).map(t=>'<div class="li"><span class="idx">•</span><span class="nm"><b>'+t.name+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'с ключом':'без ключа (анонимно/пропуск)')+'</span></div>').join(''); }
+  renderList();
+}
+document.addEventListener('DOMContentLoaded', renderList);
 </script></body></html>`;
 }
 
@@ -268,13 +318,14 @@ export function createGateway(env, request = fetch) {
         if (req.method === 'GET') { res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(configHtml(env,false)); }
         if (req.method === 'POST') {
           let body = '';
-          for await (const c of req){ body += c.toString(); if (body.length>4096) break; }
-          let ord = null;
-          try { const j = JSON.parse(body); ord = j.order; } catch { const u = new URLSearchParams(body); ord = u.get('order'); }
+          for await (const c of req){ body += c.toString(); if (body.length>8192) break; }
+          let ord = null, set = null;
+          try { const j = JSON.parse(body); ord = j.order; set = j.set; } catch { const u = new URLSearchParams(body); ord = u.get('order'); }
           if (ord != null) chainOrder.length = 0, chainOrder.push(...applyOrder(String(ord).split(/[,\s]+/)));
+          if (set && typeof set === 'object') for (const [id,v] of Object.entries(set)) applySlotValue(env, String(id), v);
           saveOrderFile();
           res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-          return res.end(JSON.stringify({ok:true,order:chainOrder.slice(),persisted:saveOrderFile(),note:'Single order for all tiers; in-memory until replica restart; saved to chain-order.json locally.'}));
+          return res.end(JSON.stringify({ok:true,order:chainOrder.slice(),chain:snapshotOf(env).chain,persisted:saveOrderFile(),note:'Single order for all tiers; key|url[|model] per provider accepted via set.{id}.'}));
         }
         return fail(res,405,'Метод не поддерживается.');
       }

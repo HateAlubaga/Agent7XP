@@ -23,3 +23,6 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 *.tmp
+
+agent7xp.chain-order.json
+chain-order.json
