@@ -1,9 +1,12 @@
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
+
+const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
 function routes(env) {
-  const mk = (n,u,model,key) => ({name:n,url:u,key:key||undefined,model});
+  const mk = (n,u,model,key,hdr) => ({name:n,url:u,key:key||undefined,model,hdr:hdr||undefined});
   const k1 = v => v ? [v] : [];
   const ones = {
     groq:     { n:'Groq',      u:'https://api.groq.com/openai/v1/chat/completions',
@@ -23,7 +26,15 @@ function routes(env) {
     llm7:     { n:'LLM7',      u:'https://api.llm7.io/v1/chat/completions',
       ann:env.ENABLE_LLM7==='1', keys:k1(env.LLM7_KEY) },
     kilo:     { n:'Kilo',      u:'https://ai-gateway.kilo.ai/api/v1/chat/completions',
-      ann:env.ENABLE_KILO==='1', keys:k1(env.KILO_KEY) }
+      ann:env.ENABLE_KILO==='1', keys:k1(env.KILO_KEY) },
+    opencode: { n:'OpenCode',  u:'https://opencode.ai/zen/v1/chat/completions',
+      ann:env.ENABLE_OPENCODE==='1', keys:k1(env.OPENCODE_KEY),
+      hdr:{
+        'User-Agent':'opencode/latest/2.0.29/cli',
+        'HTTP-Referer':'https://opencode.ai',
+        'X-Title':'opencode',
+        'X-Session-ID': env.OPENCODE_SESSION_ID || opencodeSession
+      } }
   };
   const mod = (id,tier) => {
     if (id==='groq')    return tier==='fast' ? (env.GROQ_FAST||'openai/gpt-oss-20b') : (env.GROQ_DEEP||'openai/gpt-oss-120b');
@@ -35,6 +46,7 @@ function routes(env) {
     if (id==='openrouter')return env.OPENROUTER_MODEL || 'openai/gpt-oss-120b';
     if (id==='llm7')    return env.LLM7_MODEL || 'default';
     if (id==='kilo')    return env.KILO_MODEL || 'kilo-auto/free';
+    if (id==='opencode')return env.OPENCODE_MODEL || 'gpt-4o';
     return 'default';
   };
   const chain = (order,tier) => order.flatMap(id => {
@@ -45,9 +57,11 @@ function routes(env) {
     return [];
   });
   // Порядок «Быстро» и «Обычно»: Groq → Surplus → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo.
-  // «Тщательно»: Surplus первым (большая модель), дальше тот же хвост. Без ключа маршрут пропускается.
-  const fastOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','llm7','kilo'];
-  const deepOrder = ['surplus','groq','any','gemini','gigachat','deepseek','openrouter','llm7','kilo'];
+  // «Тщательно»: Surplus первым (большая модель), дальше тот же хвост. OpenCode Zen — неофициальный
+  // бесплатный маршрут (требует спец-заголовки, без Authorization), включается флагом ENABLE_OPENCODE=1.
+  // Без ключа/флага маршрут пропускается.
+  const fastOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'];
+  const deepOrder = ['surplus','groq','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'];
   return new Map([
     ['agent-fast',   chain(fastOrder,'fast')],
     ['agent-normal', chain(fastOrder,'normal')],
@@ -133,6 +147,7 @@ export function createGateway(env, request = fetch) {
         if (abort.signal.aborted) return;
         const headers = {'content-type':'application/json'};
         if (target.key) headers.authorization = `Bearer ${target.key}`;
+        if (target.hdr) Object.assign(headers, target.hdr);
         const remaining = deadline-Date.now();
         if (remaining <= 0) break;
         const timeout = Math.min(35000,Math.floor(remaining/(plan.length-index)));

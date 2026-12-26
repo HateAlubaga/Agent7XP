@@ -31,6 +31,9 @@
 | `DEEPSEEK_MODEL` | Модель DeepSeek, по умолчанию `deepseek-chat`. |
 | `OPENROUTER_KEY` | Ключ OpenRouter. При отсутствии маршрут пропускается. |
 | `OPENROUTER_MODEL` | Модель OpenRouter, по умолчанию `openai/gpt-oss-120b`. |
+| `ENABLE_OPENCODE` | `1` для включения неофициального бесплатного маршрута OpenCode Zen (спец-заголовки, без Bearer). По умолчанию выключен. |
+| `OPENCODE_MODEL` | Модель OpenCode Zen, по умолчанию `gpt-4o`. |
+| `OPENCODE_SESSION_ID` | Идентификатор сессии; если пуст — генерируется при старте. |
 | `RPM` | Максимум запросов в минуту на токен, по умолчанию 12. Счётчик хранится в памяти одной реплики, сбрасывается при рестарте. |
 
 Нужен хотя бы один активный маршрут. Для LLM7 и Kilo по умолчанию запросы
@@ -46,14 +49,15 @@
 
 | Режим | Модель клиента | Порядок маршрутов |
 |---|---|---|
-| Быстро | `agent-fast` | Groq `openai/gpt-oss-20b` (оба ключа) → Surplus `openai-gpt-oss-20b` → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo |
-| Обычно | `agent-normal` | Groq `openai/gpt-oss-120b` (оба ключа) → Surplus `openai-gpt-oss-120b` → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo |
-| Тщательно | `agent-deep` | Surplus `openai-gpt-oss-120b` → Groq `openai/gpt-oss-120b` (оба ключа) → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → LLM7 → Kilo |
+| Быстро | `agent-fast` | Groq `openai/gpt-oss-20b` (оба ключа) → Surplus `openai-gpt-oss-20b` → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → **OpenCode Zen** → LLM7 → Kilo |
+| Обычно | `agent-normal` | Groq `openai/gpt-oss-120b` (оба ключа) → Surplus `openai-gpt-oss-120b` → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → **OpenCode Zen** → LLM7 → Kilo |
+| Тщательно | `agent-deep` | Surplus `openai-gpt-oss-120b` → Groq `openai/gpt-oss-120b` (оба ключа) → AnyModel → Gemini → GigaChat → DeepSeek → OpenRouter → **OpenCode Zen** → LLM7 → Kilo |
 
 Идентификаторы меняются через `SURPLUS_FAST`, `SURPLUS_DEEP`, `ANYMODEL_MODEL`,
 `GROQ_FAST`, `GROQ_DEEP`, `GEMINI_MODEL`, `GIGACHAT_MODEL`, `DEEPSEEK_MODEL`,
-`OPENROUTER_MODEL`, `LLM7_MODEL`, `KILO_MODEL`. Отсутствующий ключ просто убирает
-маршрут из цепочки (GigaChat/DeepSeek/OpenRouter добавляются при наличии ключа).
+`OPENROUTER_MODEL`, `OPENCODE_MODEL`, `LLM7_MODEL`, `KILO_MODEL`. Отсутствующий ключ
+или флаг просто убирает маршрут из цепочки (GigaChat/DeepSeek/OpenRouter добавляются
+при наличии ключа; OpenCode Zen — при `ENABLE_OPENCODE=1`).
 После начала выдачи ответа переключения нет. На попытку отводится до 35 секунд,
 на все маршруты вместе — до 145 секунд.
 Вход ограничен 256 КиБ, ответ — 2048 токенов. Лимит запросов не является
