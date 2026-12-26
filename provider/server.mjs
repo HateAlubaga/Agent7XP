@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
@@ -12,6 +13,21 @@ const baseOrder = {
   deep: ['surplus','groq','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo']
 };
 const chainOrder = { fast: baseOrder.fast.slice(), deep: baseOrder.deep.slice() };
+
+const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
+function loadOrderFile(){
+  try {
+    const j = JSON.parse(readFileSync(orderFile(),'utf8'));
+    if (Array.isArray(j.fast) && Array.isArray(j.deep)) {
+      chainOrder.fast = applyOrder(j.fast);
+      chainOrder.deep = applyOrder(j.deep);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({fast:chainOrder.fast,deep:chainOrder.deep},null,2),'utf8'); return true; } catch { return false; } }
+loadOrderFile();
 
 export const keyEnv = id => ({
   groq:'GROQ_KEY_1 / GROQ_KEY_2', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
@@ -225,8 +241,9 @@ export function createGateway(env, request = fetch) {
           try { const j = JSON.parse(body); fast = j.fast; deep = j.deep; } catch { const u = new URLSearchParams(body); fast = u.get('fast'); deep = u.get('deep'); }
           if (fast != null) chainOrder.fast = applyOrder(String(fast).split(/[,\s]+/));
           if (deep != null) chainOrder.deep = applyOrder(String(deep).split(/[,\s]+/));
+          saveOrderFile();
           res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-          return res.end(JSON.stringify({ok:true,order:{fast:chainOrder.fast.slice(),deep:chainOrder.deep.slice()},note:'In-memory until replica restart.'}));
+          return res.end(JSON.stringify({ok:true,order:{fast:chainOrder.fast.slice(),deep:chainOrder.deep.slice()},persisted:saveOrderFile(),note:'In-memory until replica restart; saved to chain-order.json locally.'}));
         }
         return fail(res,405,'Метод не поддерживается.');
       }
