@@ -6,9 +6,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
-export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'];
+export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','zai','opencode','llm7','kilo'];
 
-const baseOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'];
+const baseOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','zai','opencode','llm7','kilo'];
 const chainOrder = baseOrder.slice();
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
@@ -30,18 +30,19 @@ const appliedSet = {};
 export const keyEnv = id => ({
   groq:'GROQ_KEY_1 / GROQ_KEY_2', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
   gigachat:'GIGACHAT_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
-  opencode:'OPENCODE_KEY', llm7:'ENABLE_LLM7=1', kilo:'ENABLE_KILO=1'
+  opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'ENABLE_LLM7=1', kilo:'ENABLE_KILO=1'
 })[id] || '';
 const keyOneEnv = id => ({ groq:'GROQ_KEY_1', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
   gigachat:'GIGACHAT_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
-  opencode:'OPENCODE_KEY', llm7:'LLM7_KEY', kilo:'KILO_KEY' })[id] || '';
+  opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'LLM7_KEY', kilo:'KILO_KEY' })[id] || '';
 const urlEnv = id => ({ groq:'GROQ_URL', surplus:'SURPLUS_URL', any:'ANYMODEL_URL', gemini:'GEMINI_URL',
   gigachat:'GIGACHAT_URL', deepseek:'DEEPSEEK_URL', openrouter:'OPENROUTER_URL',
-  opencode:'OPENCODE_URL', llm7:'LLM7_URL', kilo:'KILO_URL' })[id] || '';
+  opencode:'OPENCODE_URL', zai:'ZAI_URL', llm7:'LLM7_URL', kilo:'KILO_URL' })[id] || '';
 const modelEnv = id => ({ groq:'GROQ_MODEL', surplus:'SURPLUS_MODEL', any:'ANYMODEL_MODEL', gemini:'GEMINI_MODEL',
   gigachat:'GIGACHAT_MODEL', deepseek:'DEEPSEEK_MODEL', openrouter:'OPENROUTER_MODEL',
-  opencode:'OPENCODE_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL' })[id] || '';
+  opencode:'OPENCODE_MODEL', zai:'ZAI_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL' })[id] || '';
 const enableEnv = id => ({ llm7:'ENABLE_LLM7', kilo:'ENABLE_KILO' })[id] || '';
+const providerHint = id => ({ groq:'ключ; free-tier 10 req/мин (gpt-oss-120b)', surplus:'ключ', any:'ключ; есть free-модели и роутер', gemini:'ключ; щедрый free-tier', gigachat:'ключ; работает из РФ (Sber Studio, freemium)', deepseek:'ключ; prepaid, free-уровня нет — низк. приоритет', openrouter:'ключ; :free варианты без кредитов', zai:'ключ/часто без карты; работает из РФ, GLM-Flash', opencode:'ключ (анонимный header-обход мёртв — 400)', llm7:'без ключа (keyless free-tier)', kilo:'без ключа/flag, free-tier' })[id] || '';
 
 function applySlotValue(env, id, value){
   if (!id || !PROVIDER_IDS.includes(id)) return false;
@@ -82,6 +83,8 @@ function slotsOf(env){
       keys:k1(env.DEEPSEEK_KEY) },
     openrouter:{n:'OpenRouter',u:u('openrouter','https://openrouter.ai/api/v1/chat/completions'),
       keys:k1(env.OPENROUTER_KEY) },
+    zai:      { n:'Z AI',      u:u('zai','https://open.bigmodel.cn/api/paas/v4/chat/completions'),
+      keys:k1(env.ZAI_KEY) },
     llm7:     { n:'LLM7',      u:u('llm7','https://api.llm7.io/v1/chat/completions'),
       ann:env.ENABLE_LLM7==='1', keys:k1(env.LLM7_KEY) },
     kilo:     { n:'Kilo',      u:u('kilo','https://ai-gateway.kilo.ai/api/v1/chat/completions'),
@@ -105,6 +108,7 @@ function modelOf(env,id){
   if (id==='gigachat')return env.GIGACHAT_MODEL || 'GigaChat:latest';
   if (id==='deepseek')return env.DEEPSEEK_MODEL || 'deepseek-chat';
   if (id==='openrouter')return env.OPENROUTER_MODEL || 'openai/gpt-oss-120b';
+  if (id==='zai')     return env.ZAI_MODEL || 'glm-4.7-flash';
   if (id==='llm7')    return env.LLM7_MODEL || 'default';
   if (id==='kilo')    return env.KILO_MODEL || 'kilo-auto/free';
   if (id==='opencode')return env.OPENCODE_MODEL || 'gpt-4o';
@@ -182,7 +186,8 @@ function snapshotOf(env){
         id, name:s.n, env:keyEnv(id), url:s.u,
         model: modelOf(env,id),
         hasKey:s.keys.length>0, anonymous:s.ann,
-        active: s.keys.length>0 || s.ann
+        active: s.keys.length>0 || s.ann,
+        hint: providerHint(id)
       };
     }),
     chain: chainOf(env).map(t => ({ name:t.name, model:t.model, hasKey:!!t.key })),
@@ -231,7 +236,8 @@ function configHtml(env, applied){
   <div class="row"><label>Провайдер</label><select id="pid">${opts}</select></div>
   <div class="row"><label>Ключ|адрес [|модель]</label><input id="kv" class="grow" placeholder="sk-xxx|https://api.example/v1/chat/completions"></div>
   <div class="row"><button type="button" class="pri" id="setkey">Задать ключ и адрес</button><span class="muted" style="font-size:11px">одно поле: сначала ключ, потом | и адрес, потом | и модель (если надо)</span></div>
-  <div id="pal">${pal}</div>
+  <div class="row"><button type="button" class="pri" id="preset">Рекомендуемый порядок (РФ)</button><span class="muted" style="font-size:11px">кнопка впишет порядок, «Применить» сохранит</span></div>
+  <div id="pal"></div>
   <label style="margin-top:8px;font-size:12.5px">Поле очереди (id через запятую):<br><input id="cur" value="${htmlEscape(cur)}"></label>
   <div class="row"><button type="button" class="pri" id="apply">Применить очередь</button><button type="button" id="reset">Сбросить по умолчанию</button></div>
  </div>
@@ -252,9 +258,13 @@ window.__providers = ${JSON.stringify(snap.providers)};
 window.__chain = ${JSON.stringify(snap.chain)};
 const cur = document.getElementById('cur');
 const list = document.getElementById('list');
+const pal = document.getElementById('pal');
+const RECOMMENDED = ['gemini','groq','zai','gigachat','anymodel','openrouter','surplus','deepseek','opencode','llm7','kilo'];
 let order = ${JSON.stringify(snap.order)};
-function renderList(){ list.innerHTML = (order.length?order:snapOrderDefault()).map((id,i)=>{ const p = window.__providers.find(x=>x.id===id); if(!p)return ''; const st = p.active?'активен':'пропуск (нет ключа/флага)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">▲</button><button type="button" data-act="down" data-i="'+i+'">▼</button><button type="button" data-act="del" data-i="'+i+'">✕</button></span></div>'; }).join(''); }
-function snapOrderDefault(){ return []; }
+function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function renderProviders(){ pal.innerHTML = (window.__providers||[]).map(p=>{ const st = p.active?'<b style="color:#1a7f37">● '+esc(p.name)+'</b>':'<span style="color:#b00">○ '+esc(p.name)+'</span>'; const h = p.hint?'<span class="hint">'+esc(p.hint)+'</span>':''; return '<div class="slot '+(p.active?'':'off')+'" data-id="'+esc(p.id)+'"><span class="nm">'+st+'</span>'+h+'<span class="md"><small>'+esc(p.model)+'</small></span><span class="env"><code>'+esc(p.env)+'</code></span><button type="button" data-add="'+esc(p.id)+'">в очередь</button></div>'; }).join(''); }
+function setOrderFromPreset(){ cur.value = RECOMMENDED.join(', '); order = RECOMMENDED.slice(); renderList(); }
+function renderList(){ renderProviders(); list.innerHTML = (order.length?order:[]).map((id,i)=>{ const p = window.__providers.find(x=>x.id===id); if(!p)return ''; const st = p.active?'активен':'пропуск (нет ключа/флага)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">▲</button><button type="button" data-act="down" data-i="'+i+'">▼</button><button type="button" data-act="del" data-i="'+i+'">✕</button></span></div>'; }).join(''); }
 document.getElementById('pal').onclick = e => { const b=e.target.closest('button[data-add]'); if(!b)return; const id=b.dataset.add; if(!order.includes(id)){ order.push(id); cur.value = order.join(', '); renderList(); } };
 document.getElementById('list').onclick = e => { const b=e.target.closest('button[data-act]'); if(!b)return; const i=+b.dataset.i; const act=b.dataset.act; if(act==='del'){ order.splice(i,1); } else if(act==='up'&&i>0){ const t=order[i-1]; order[i-1]=order[i]; order[i]=t; } else if(act==='down'&&i<order.length-1){ const t=order[i+1]; order[i+1]=order[i]; order[i]=t; } else return; cur.value = order.join(', '); renderList(); };
 document.getElementById('setkey').onclick = async () => {
@@ -268,6 +278,7 @@ document.getElementById('setkey').onclick = async () => {
 };
 document.getElementById('apply').onclick = async () => { await send(cur.value); };
 document.getElementById('reset').onclick = () => { window.location.reload(); };
+document.getElementById('preset').onclick = setOrderFromPreset;
 async function send(v){
   const ids = v.split(/[,\s]+/).filter(Boolean).join(',');
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:ids})});
