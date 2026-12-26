@@ -28,7 +28,7 @@ function routes(env) {
     kilo:     { n:'Kilo',      u:'https://ai-gateway.kilo.ai/api/v1/chat/completions',
       ann:env.ENABLE_KILO==='1', keys:k1(env.KILO_KEY) },
     opencode: { n:'OpenCode',  u:'https://opencode.ai/zen/v1/chat/completions',
-      ann:env.ENABLE_OPENCODE==='1', keys:k1(env.OPENCODE_KEY),
+      keys:k1(env.OPENCODE_KEY),
       hdr:{
         'User-Agent':'opencode/latest/2.0.29/cli',
         'HTTP-Referer':'https://opencode.ai',
