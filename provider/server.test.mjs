@@ -32,7 +32,7 @@ test('paid failures and blank output fall back without forwarding credentials', 
   const result = await post({...payload, max_tokens:999999, extra:'ignored'});
   assert.equal((await result.json()).choices[0].message.content,'ok');
   assert.deepEqual(calls.map(x=>x.key),['Bearer test-s','Bearer test-a',undefined,undefined]);
-  assert.deepEqual(calls.map(x=>x.model),['openai-gpt-oss-20b','ds/deepseek-v4-flash','default','kilo-auto/free']);
+  assert.deepEqual(calls.map(x=>x.model),['openai-gpt-oss-120b','ds/deepseek-v4-flash','default','kilo-auto/free']);
   assert.ok(calls.every(x=>x.max_tokens<=2048 && !x.extra));
 });
 test('per-client limit and SSE response', async t=>{

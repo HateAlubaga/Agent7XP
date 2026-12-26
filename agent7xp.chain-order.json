@@ -1,0 +1,14 @@
+{
+  "order": [
+    "llm7",
+    "groq",
+    "surplus",
+    "any",
+    "gemini",
+    "gigachat",
+    "deepseek",
+    "openrouter",
+    "opencode",
+    "kilo"
+  ]
+}

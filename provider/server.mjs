@@ -8,25 +8,19 @@ const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
 export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'];
 
-const baseOrder = {
-  fast: ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'],
-  deep: ['surplus','groq','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo']
-};
-const chainOrder = { fast: baseOrder.fast.slice(), deep: baseOrder.deep.slice() };
+const baseOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','opencode','llm7','kilo'];
+const chainOrder = baseOrder.slice();
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
 function loadOrderFile(){
   try {
     const j = JSON.parse(readFileSync(orderFile(),'utf8'));
-    if (Array.isArray(j.fast) && Array.isArray(j.deep)) {
-      chainOrder.fast = applyOrder(j.fast);
-      chainOrder.deep = applyOrder(j.deep);
-      return true;
-    }
+    const list = Array.isArray(j.order) ? j.order : (Array.isArray(j.fast) ? j.fast : null);
+    if (list) { chainOrder.length = 0; chainOrder.push(...applyOrder(list)); return true; }
   } catch {}
   return false;
 }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({fast:chainOrder.fast,deep:chainOrder.deep},null,2),'utf8'); return true; } catch { return false; } }
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:chainOrder.slice()},null,2),'utf8'); return true; } catch { return false; } }
 loadOrderFile();
 
 export const keyEnv = id => ({
@@ -75,9 +69,9 @@ function slotsOf(env){
   };
 }
 
-function modOf(env,id,tier){
-  if (id==='groq')    return tier==='fast' ? (env.GROQ_FAST||'openai/gpt-oss-20b') : (env.GROQ_DEEP||'openai/gpt-oss-120b');
-  if (id==='surplus') return tier==='fast' ? (env.SURPLUS_FAST||'openai-gpt-oss-20b') : (env.SURPLUS_DEEP||'openai-gpt-oss-120b');
+function modelOf(env,id){
+  if (id==='groq')    return env.GROQ_MODEL || env.GROQ_DEEP || 'openai/gpt-oss-120b';
+  if (id==='surplus') return env.SURPLUS_MODEL || env.SURPLUS_DEEP || 'openai-gpt-oss-120b';
   if (id==='any')     return env.ANYMODEL_MODEL || 'ds/deepseek-v4-flash';
   if (id==='gemini')  return env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
   if (id==='gigachat')return env.GIGACHAT_MODEL || 'GigaChat:latest';
@@ -89,22 +83,19 @@ function modOf(env,id,tier){
   return 'default';
 }
 
-function chainOf(env,tier){
+function chainOf(env){
   const ones = slotsOf(env);
-  const order = chainOrder[tier==='deep'?'deep':'fast'];
-  return order.flatMap(id => {
+  return chainOrder.flatMap(id => {
     const s = ones[id];
     if (!s) return [];
-    if (s.keys.length) return s.keys.map(k => mk(s.n,s.u,modOf(env,id,tier),k,s.hdr));
-    if (s.ann) return [mk(s.n,s.u,modOf(env,id,tier),undefined,s.hdr)];
+    if (s.keys.length) return s.keys.map(k => mk(s.n,s.u,modelOf(env,id),k,s.hdr));
+    if (s.ann) return [mk(s.n,s.u,modelOf(env,id),undefined,s.hdr)];
     return [];
   });
 }
 
 function planFor(env,model){
-  if (model==='agent-fast') return chainOf(env,'fast');
-  if (model==='agent-normal') return chainOf(env,'normal');
-  if (model==='agent-deep') return chainOf(env,'deep');
+  if (['agent-fast','agent-normal','agent-deep'].includes(model)) return chainOf(env);
   return undefined;
 }
 
@@ -116,15 +107,15 @@ function applyOrder(list){
     if (!s || !PROVIDER_IDS.includes(s) || seen.has(s)) continue;
     seen.add(s); out.push(s);
   }
-  for (const id of baseOrder.fast){ if (!seen.has(id)){ seen.add(id); out.push(id); } }
+  for (const id of baseOrder){ if (!seen.has(id)){ seen.add(id); out.push(id); } }
   return out;
 }
 
 function routes(env) {
   return new Map([
-    ['agent-fast',   chainOf(env,'fast')],
-    ['agent-normal', chainOf(env,'fast')],
-    ['agent-deep',   chainOf(env,'deep')]
+    ['agent-fast',   chainOf(env)],
+    ['agent-normal', chainOf(env)],
+    ['agent-deep',   chainOf(env)]
   ]);
 }
 
@@ -161,12 +152,12 @@ function snapshotOf(env){
       const s = ones[id] || { n:id, u:'', keys:[], ann:false };
       return {
         id, name:s.n, env:keyEnv(id), url:s.u,
-        models:{ fast:modOf(env,id,'fast'), normal:modOf(env,id,'normal'), deep:modOf(env,id,'deep') },
+        model: modelOf(env,id),
         hasKey:s.keys.length>0, anonymous:s.ann,
         active: s.keys.length>0 || s.ann
       };
     }),
-    order: { fast: chainOrder.fast.slice(), deep: chainOrder.deep.slice() }
+    order: chainOrder.slice()
   };
 }
 
@@ -174,35 +165,76 @@ function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;',
 
 function configHtml(env, applied){
   const snap = snapshotOf(env);
-  const rows = snap.providers.map(p => `<tr><td><code>${htmlEscape(p.id)}</code></td><td>${htmlEscape(p.name)}</td>`+
-    `<td><code>${htmlEscape(p.env)}</code></td>`+
-    `<td><small>${htmlEscape(p.models.fast)}</small></td>`+
-    `<td>${p.active?`<b style="color:#1a7f37">активен</b>`:`<span style="color:#b00">пропуск (нет ключа/флага)</span>`}</td></tr>`).join('\n');
-  const fastVal = snap.order.fast.join(', ');
-  const deepVal = snap.order.deep.join(', ');
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Agent7XP — провайдеры</title>
-<style>body{font-family:system-ui,sans-serif;margin:24px;color:#222}h1{font-size:20px}table{border-collapse:collapse;margin:12px 0}td,th{border:1px solid #ccc;padding:5px 9px;font-size:13px}th{background:#f0f0f0}code{font-size:12px;background:#f4f4f4;padding:1px 4px;border-radius:3px}form{margin:8px 0}label{font-size:13px;display:block;margin:6px 0 2px}input[type=text]{width:min(640px,92%);font-size:12px;padding:5px}button{font-size:13px;padding:6px 14px;margin:4px 6px 0 0;cursor:pointer}.muted{color:#666;font-size:12.5px}#ok{color:#1a7f37;font-weight:600}</style></head><body>
+  const pal = snap.providers.map(p => {
+    const st = p.active ? `<b style="color:#1a7f37">● ${htmlEscape(p.name)}</b>` : `<span style="color:#b00">○ ${htmlEscape(p.name)}</span>`;
+    return `<div class="slot ${p.active?'':'off'}" data-id="${htmlEscape(p.id)}">`+
+      `<span class="nm">${st}</span><span class="md"><small>${htmlEscape(p.model)}</small></span>`+
+      `<span class="env"><code>${htmlEscape(p.env)}</code></span>`+
+      `<button type="button" data-add="${htmlEscape(p.id)}">в очередь</button></div>`;
+  }).join('\n');
+  const list = snap.order.map((id,i) => {
+    const p = snap.providers.find(x=>x.id===id);
+    if(!p) return '';
+    const st = p.active ? 'активен' : 'пропуск (нет ключа/флага)';
+    return `<div class="li" data-id="${htmlEscape(id)}">`+
+      `<span class="idx">${i+1}.</span><span class="nm"><b>${htmlEscape(p.name)}</b> <small>${htmlEscape(p.model)}</small></span>`+
+      `<span class="st">${st}</span>`+
+      `<span class="ctl"><button type="button" data-act="up" data-i="${i}">▲</button>`+
+      `<button type="button" data-act="down" data-i="${i}">▼</button>`+
+      `<button type="button" data-act="del" data-i="${i}">✕</button></span></div>`;
+  }).join('\n');
+  const cur = snap.order.join(', ');
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Agent7XP — настройка провайдеров</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:24px;color:#222;background:#fbfbfa}
+ h1{font-size:19px} .muted{color:#666;font-size:12.5px}
+ .cols{display:flex;gap:18px;margin-top:12px;flex-wrap:wrap}
+ .col{flex:1 1 320px;min-width:300px;background:#fff;border:1px solid #e3e3e3;border-radius:8px;padding:12px 14px}
+ .col h2{font-size:14px;margin:0 0 8px;color:#333}
+ .slot,.li{display:flex;align-items:center;gap:8px;padding:6px 6px;border-bottom:1px solid #eee;flex-wrap:wrap}
+ .slot.off{opacity:.55} .nm{flex:1 1 auto} .md{flex:1 1 auto;color:#777} .env{flex:1 1 120px;color:#999}
+ button{font-size:12px;padding:3px 8px;margin:2px 3px 2px 0;cursor:pointer;border:1px solid #ccc;border-radius:4px;background:#f4f4f4}
+ button.pri{background:#1a7f37;color:#fff;border-color:#1a7f37}
+ .li .idx{color:#999;min-width:18px} .li .nm{flex:2 1 180px} .li .st{font-size:11.5px;color:#8899a8;flex:1 1 120px}
+ #cur{width:100%;font-size:12px;padding:6px;box-sizing:border-box;margin:6px 0;font-family:ui-monospace,monospace}
+ #ok{color:#1a7f37;font-weight:600;font-size:13px}
+</style></head><body>
 <h1>Agent7XP — настройка провайдеров</h1>
-<p class="muted">Порядок в цепочке <b>в памяти до рестарта реплики</b>: Railway Variables отсюда не перезаписываются. Без ключа/флага маршрут пропускается и не тратит попытку.</p>
+<p class="muted">Одна очередь на все режимы («Быстро/Обычно/Тщательно»). Слева — выбрать порядок, справа — смотреть, что реально пойдёт в ход. Без ключа/флага маршрут пропускается и не тратит попытку. Порядок в памяти до рестарта реплики; Railway Variables отсюда не перезаписываются.</p>
+<div class="cols">
+ <div class="col"><h2>Очередь — выбрать</h2>
+  <div id="pal">${pal}</div>
+  <label style="margin-top:8px;font-size:12.5px">Поле очереди (id через запятую):<br><input id="cur" value="${htmlEscape(cur)}"></label>
+  <button type="button" class="pri" id="apply">Применить очередь</button>
+  <button type="button" id="reset">Сбросить по умолчанию</button>
+ </div>
+ <div class="col"><h2>Смотреть — что пойдёт в ход</h2>
+  <div id="list">${list}</div>
+  <p class="muted" id="resolv"></p>
+ </div>
+</div>
 <p><a href="/config.json" target="_blank">config.json (машиночитаемый)</a> &middot; /health — 200.</p>
-<table><tr><th>id</th><th>провайдер</th><th>env-ключ</th><th>модель (fast)</th><th>статус</th></tr>
-${rows}</table>
-<h2>Порядок попытки</h2>
-<form id="ffast"><label>Быстро / Обычно (agent-fast, agent-normal)<br><input type="text" name="fast" value="${htmlEscape(fastVal)}"></label><button type="submit">Применить</button></form>
-<form id="fdeep"><label>Тщательно (agent-deep)<br><input type="text" name="deep" value="${htmlEscape(deepVal)}"></label><button type="submit">Применить</button></form>
 <p id="ok" class="muted"></p>
 <script>
 const tok = new URLSearchParams(location.search).get('token')||'';
 const q = tok ? '?token='+encodeURIComponent(tok) : '';
 const lnk = document.querySelector('a[href="/config.json"]'); if(lnk) lnk.href += q;
-async function send(form, field){
-  const v = form.elements[field].value.split(/[,\s]+/).filter(Boolean).join(',');
-  const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({[field]:v})});
+const cur = document.getElementById('cur');
+const list = document.getElementById('list');
+let order = ${JSON.stringify(snap.order)};
+function render(){ list.innerHTML = order.map((id,i)=>{ const p = (window.__providers||[]).find(x=>x.id===id); if(!p)return ''; const st = p.active?'активен':'пропуск (нет ключа/флага)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">▲</button><button type="button" data-act="down" data-i="'+i+'">▼</button><button type="button" data-act="del" data-i="'+i+'">✕</button></span></div>'; }).join(''); }
+document.getElementById('pal').onclick = e => { const b=e.target.closest('button[data-add]'); if(!b)return; const id=b.dataset.add; if(!order.includes(id)){ order.push(id); cur.value = order.join(', '); render(); } };
+document.getElementById('list').onclick = e => { const b=e.target.closest('button[data-act]'); if(!b)return; const i=+b.dataset.i; const act=b.dataset.act; const id=order[i]; if(act==='del'){ order.splice(i,1); } else if(act==='up'&&i>0){ const t=order[i-1]; order[i-1]=order[i]; order[i]=t; } else if(act==='down'&&i<order.length-1){ const t=order[i+1]; order[i+1]=order[i]; order[i]=t; } else return; cur.value = order.join(', '); render(); };
+document.getElementById('apply').onclick = async () => { await send(cur.value); };
+document.getElementById('reset').onclick = () => { window.location.reload(); };
+async function send(v){
+  const ids = v.split(/[,\s]+/).filter(Boolean).join(',');
+  const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:ids})});
   const ok = document.getElementById('ok');
-  ok.textContent = r.ok ? ('Применено: '+v) : ('Ошибка '+r.status);
+  ok.textContent = r.ok ? ('Применено: '+ids) : ('Ошибка '+r.status);
+  if(r.ok){ try { const j = await (await fetch('/config.json'+q)).json(); order = j.order||order; cur.value = (j.order||[]).join(', '); render(); } catch{} }
 }
-document.getElementById('ffast').onsubmit=e=>{e.preventDefault();send(e.target,'fast');};
-document.getElementById('fdeep').onsubmit=e=>{e.preventDefault();send(e.target,'deep');};
+document.addEventListener('DOMContentLoaded', render);
 </script></body></html>`;
 }
 
@@ -237,13 +269,12 @@ export function createGateway(env, request = fetch) {
         if (req.method === 'POST') {
           let body = '';
           for await (const c of req){ body += c.toString(); if (body.length>4096) break; }
-          let fast = null, deep = null;
-          try { const j = JSON.parse(body); fast = j.fast; deep = j.deep; } catch { const u = new URLSearchParams(body); fast = u.get('fast'); deep = u.get('deep'); }
-          if (fast != null) chainOrder.fast = applyOrder(String(fast).split(/[,\s]+/));
-          if (deep != null) chainOrder.deep = applyOrder(String(deep).split(/[,\s]+/));
+          let ord = null;
+          try { const j = JSON.parse(body); ord = j.order; } catch { const u = new URLSearchParams(body); ord = u.get('order'); }
+          if (ord != null) chainOrder.length = 0, chainOrder.push(...applyOrder(String(ord).split(/[,\s]+/)));
           saveOrderFile();
           res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-          return res.end(JSON.stringify({ok:true,order:{fast:chainOrder.fast.slice(),deep:chainOrder.deep.slice()},persisted:saveOrderFile(),note:'In-memory until replica restart; saved to chain-order.json locally.'}));
+          return res.end(JSON.stringify({ok:true,order:chainOrder.slice(),persisted:saveOrderFile(),note:'Single order for all tiers; in-memory until replica restart; saved to chain-order.json locally.'}));
         }
         return fail(res,405,'Метод не поддерживается.');
       }
