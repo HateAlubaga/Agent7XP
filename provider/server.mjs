@@ -17,7 +17,7 @@ function loadOrderFile(env){
     const j = JSON.parse(readFileSync(orderFile(),'utf8'));
     const list = Array.isArray(j.order) ? j.order : (Array.isArray(j.fast) ? j.fast : null);
     if (list) { chainOrder.length = 0; chainOrder.push(...applyOrder(list)); }
-    if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) applySlotValue(env, String(id), v);
+    if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); }
     return true;
   } catch {}
   return false;
@@ -46,14 +46,17 @@ const providerHint = id => ({ groq:'ключ; free-tier 10 req/мин (gpt-oss-1
 
 function applySlotValue(env, id, value){
   if (!id || !PROVIDER_IDS.includes(id)) return false;
+  const clear = String(value).trim() === '-' || String(value).startsWith('!');
   const parts = String(value).split('|').map(s => s.trim());
-  const key = parts[0] || '', u = parts[1] || '', md = parts[2] || '';
+  const key = clear ? '' : (parts[0] || '');
+  const u = clear ? '' : (parts[1] || '');
+  const md = clear ? '' : (parts[2] || '');
   const ke = keyOneEnv(id), ue = urlEnv(id), me = modelEnv(id), ef = enableEnv(id);
-  if (ke && key) env[ke] = key;
+  if (ke) { if (key) env[ke] = key; else delete env[ke]; }
   if (ue) { if (u) env[ue] = u; else delete env[ue]; }
-  if (me && md) env[me] = md;
+  if (me && (md || clear)) { if (md) env[me] = md; else delete env[me]; }
   if (ef && key) env[ef] = '1';
-  appliedSet[id] = value;
+  if (clear) appliedSet[id] = ''; else appliedSet[id] = value;
   return true;
 }
 
@@ -107,7 +110,7 @@ function modelOf(env,id){
   if (id==='gemini')  return env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
   if (id==='gigachat')return env.GIGACHAT_MODEL || 'GigaChat:latest';
   if (id==='deepseek')return env.DEEPSEEK_MODEL || 'deepseek-chat';
-  if (id==='openrouter')return env.OPENROUTER_MODEL || 'openai/gpt-oss-120b';
+  if (id==='openrouter')return env.OPENROUTER_MODEL || 'openrouter/free';
   if (id==='zai')     return env.ZAI_MODEL || 'glm-4.7-flash';
   if (id==='llm7')    return env.LLM7_MODEL || 'default';
   if (id==='kilo')    return env.KILO_MODEL || 'kilo-auto/free';

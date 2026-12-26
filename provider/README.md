@@ -49,6 +49,31 @@
 вставьте в поле добавления ключа `https://ваш-домен|клиентский-токен` и нажмите
 «Добавить ключ». Адрес `/v1/chat/completions` подставляется автоматически.
 
+## Как завести ключи (коротко, для ручного добавления)
+
+Ключ и адрес пишутся в одно поле на `/config` — `ключ|адрес[|модель]`, например
+`sk-xxx|https://api.groq.com/openai/v1/chat/completions`. Поле «Провайдер» выбирает id.
+Чтобы очистить ключ/адрес провайдера, введи `-` (минус) и «Задать ключ и адрес».
+
+Какой провайдер что требует и где брать ключ (актуально на конец 2026, проверяй вручную):
+
+| Провайдер | Ключ | Бесплатно? | Откуда |
+|---|---|---|---|
+| `gemini` | да, free-tier щедрый | да | Google AI Studio (aistudio.google.com) |
+| `groq` | да | да, ~10 req/мин, 100/день на gpt-oss-120b | console.groq.com |
+| `zai` | да (часто без карты) | обычно | open.bigmodel.cn (Z AI / Zhipu) |
+| `gigachat` | да (Sber Studio) | freemium | developers.sber.ru / Studio; работает из РФ |
+| `anymodel` | да | есть free-модели и авто-роутер | anymodel.org |
+| `openrouter` | да | `openrouter/free` роутер и `:free` варианты, кредитов не надо | openrouter.ai |
+| `surplus` | да | нет явного free | api.surplusintelligence.ai |
+| `deepseek` | да, prepaid | free-уровня нет | api.deepseek.com (низший приоритет без баланса) |
+| `opencode` | да (Zen/Console) | норма: `jev-1.13-free` ограничен по времени | opencode.ai; header-обход мёртв (400) |
+| `llm7` | нет (keyless) | да, ротируется | api.llm7.io — включить `ENABLE_LLM7=1` |
+| `kilo` | нет/flag | free-tier есть, анонимно 403 | ai-gateway.kilo.ai — `ENABLE_KILO=1` |
+
+Порядок по умолчанию — кнопка «Рекомендуемый порядок (РФ)» на странице: Gemini → Groq →
+Z AI → GigaChat → AnyModel → OpenRouter → Surplus → DeepSeek → OpenCode → LLM7 → Kilo.
+
 ## Маршруты
 
 Все три режима клиента (`agent-fast`, `agent-normal`, `agent-deep`) теперь идут по
