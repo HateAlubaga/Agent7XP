@@ -223,26 +223,60 @@ function configHtml(env, applied){
   const cur = snap.order.join(', ');
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Agent7XP — настройка провайдеров</title>
 <style>
- body{font-family:system-ui,sans-serif;margin:24px;color:#222;background:#fbfbfa}
- h1{font-size:19px} .muted{color:#666;font-size:12.5px}
- .cols{display:flex;gap:18px;margin-top:12px;flex-wrap:wrap}
- .col{flex:1 1 340px;min-width:320px;background:#fff;border:1px solid #e3e3e3;border-radius:8px;padding:12px 14px}
- .col h2{font-size:14px;margin:0 0 8px;color:#333}
- .slot,.li{display:flex;align-items:center;gap:8px;padding:6px 6px;border-bottom:1px solid #eee;flex-wrap:wrap}
- .slot.off{opacity:.55} .nm{flex:1 1 auto} .md{flex:1 1 auto;color:#777} .env{flex:1 1 120px;color:#999}
- button{font-size:12px;padding:3px 8px;margin:2px 3px 2px 0;cursor:pointer;border:1px solid #ccc;border-radius:4px;background:#f4f4f4}
- button.pri{background:#1a7f37;color:#fff;border-color:#1a7f37}
- input[type=text],select{font-size:12px;padding:5px;margin:2px 4px 2px 0;border:1px solid #ccc;border-radius:4px;width:100%;box-sizing:border-box;font-family:ui-monospace,monospace}
- .row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;align-items:center}
- .row>label{flex:1 1 140px;font-size:12px;color:#555}
- .grow{flex:2 1 200px}
- .li .idx{color:#999;min-width:18px} .li .nm{flex:2 1 180px} .li .st{font-size:11.5px;color:#8899a8;flex:1 1 120px}
- .chain{border:1px dashed #c5c5c5;border-radius:6px;padding:8px 8px;margin:8px 0;background:#fafafa}
- #cur{font-size:12px;padding:6px;margin:6px 0;font-family:ui-monospace,monospace}
- #ok{color:#1a7f37;font-weight:600;font-size:13px}
+:root{--ink:#17212b;--paper:#f4f1e8;--card:#ffffff;--line:#e0d9cc;--line2:#d6cfc0;--muted:#5f6d7b;--active:#1f6b4a;--active-bg:#e6f3ea;--skip:#a3332a;--skip-bg:#f9e8e5;--accent:#c03716;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--ink);font-family:"Segoe UI","Helvetica Neue",Arial,sans-serif;font-size:clamp(14px,1.05vw,16px);line-height:1.55;margin:0;padding:clamp(14px,2.2vw,30px);-webkit-font-smoothing:antialiased}
+.eyebrow{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);margin-bottom:8px}
+h1{font-size:clamp(23px,3.1vw,36px);line-height:1.16;letter-spacing:-.025em;margin:0 0 10px;max-width:60ch;text-wrap:balance}
+.lede{max-width:62ch;color:var(--muted);font-size:clamp(14px,1.15vw,15.5px);margin:0 0 20px}
+.muted{color:var(--muted);font-size:13px}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px;align-items:start;margin-top:4px}
+@media(max-width:860px){.cols{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:clamp(14px,1.7vw,20px);box-shadow:0 1px 2px rgba(23,33,43,.05)}
+.card>h2{font-size:clamp(15px,1.4vw,17px);margin:0 0 4px;letter-spacing:-.01em;text-wrap:balance}
+.card>.sub,.card p.sub{color:var(--muted);font-size:13px;margin:0 0 14px;max-width:60ch}
+.ruler{height:1px;background:var(--line);margin:14px 0}
+.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:11px 0}
+.row.stack{align-items:stretch}
+label.f{font-size:13px;color:var(--ink);display:inline-flex;align-items:center;gap:7px;cursor:pointer}
+label.f input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;cursor:pointer}
+select,input[type=text]{font:inherit;font-size:13.5px;color:var(--ink);background:#fff;border:1px solid var(--line2);border-radius:8px;padding:8px 10px;width:100%;box-sizing:border-box}
+select:focus,input[type=text]:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
+button{font:inherit;font-size:13px;font-weight:600;color:var(--ink);background:#fff;border:1px solid var(--line2);border-radius:8px;padding:8px 13px;cursor:pointer;letter-spacing:-.01em}
+button:hover{background:#f2ede3}
+button:active{transform:scale(.98);background:#ece6d9}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button.pri{background:var(--accent);color:#fff;border-color:var(--accent)}
+button.pri:hover{background:#b63512}
+button.pri:active{background:#a53110;transform:scale(.98)}
+.slot,.li{display:flex;align-items:center;gap:10px;padding:9px 6px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.slot:last-child,.li:last-child{border-bottom:none}
+.slot.off{opacity:.62}
+.slot .hint{flex-basis:100%;color:var(--muted);font-size:12px;line-height:1.45;letter-spacing:.01em;padding-left:26px;text-wrap:pretty}
+.nm{flex:1 1 auto;min-width:118px}
+.md{flex:1 1 auto;color:var(--muted);font-size:12.5px;min-width:92px}
+.env{flex:0 1 auto;color:var(--muted);font-size:11.5px;letter-spacing:.01em}
+code{font-family:var(--mono);font-size:11.5px;background:#f1ece2;padding:1px 5px;border-radius:5px}
+.badge{font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;white-space:nowrap}
+.badge.on{color:var(--active);background:var(--active-bg)}
+.badge.off{color:var(--skip);background:var(--skip-bg)}
+.chain{border:1px dashed var(--line2);border-radius:10px;padding:11px 11px;margin:12px 0;background:#fbf9f3}
+.chain>h3{font-size:13px;margin:0 0 8px;color:var(--muted);letter-spacing:-.01em}
+.li .idx{color:var(--muted);min-width:20px;font-variant-numeric:tabular-nums}
+.li .nm{flex:2 1 168px}
+.li .st{flex:1 1 130px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.ctl{display:flex;gap:3px;flex:0 0 auto}
+.ctl button{font-size:11px;padding:4px 7px;border-radius:6px;background:#f1ece2}
+.ctl button:hover{background:#e7ddd0}
+.ctl button:active{transform:scale(.96)}
+#cur{font-family:var(--mono);font-size:12.5px;padding:9px 10px;margin:10px 0;font-variant-numeric:tabular-nums}
+#ok{color:var(--active);font-weight:600;font-size:13px;min-height:1em}
+footer{margin-top:22px;color:var(--muted);font-size:12.5px}
+footer a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+input::placeholder{color:#7c8793;opacity:1}
 </style></head><body>
 <h1>Agent7XP — настройка провайдеров</h1>
-<p class="muted">Одна очередь на все режимы («Быстро/Обычно/Тщательно»). Слева — пишешь ключ и адрес провайдера вместе и выбираешь очередь, справа — смотришь, что реально пойдёт в ход. Без ключа/флага маршрут пропускается и не тратит попытку.</p>
+<p class="lede">Одна очередь на все режимы («Быстро/Обычно/Тщательно»). Слева — пишешь ключ и адрес провайдера вместе и выбираешь очередь, справа — смотришь, что реально пойдёт в ход. Без ключа/флага маршрут пропускается и не тратит попытку.</p>
 <div class="cols">
  <div class="col"><h2>Очередь — выбрать</h2>
   <div class="row"><label>Провайдер</label><select id="pid">${opts}</select></div>
