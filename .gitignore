@@ -35,3 +35,7 @@ dbg*.txt
 prof*.js
 cloudru_*.js
 *.key.json
+local_restart.ps1
+railway_retry.ps1
+cloudru_*.js
+
