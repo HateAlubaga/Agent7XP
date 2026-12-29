@@ -6,19 +6,26 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
-export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','zai','opencode','llm7','kilo'];
+export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo'];
 
-const baseOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','zai','opencode','llm7','kilo'];
-function currentOrder(){ try{ const j=JSON.parse(readFileSync(orderFile(),'utf8')); if(Array.isArray(j.order)&&j.order.length) return j.order.slice(); }catch{} return baseOrder.slice(); }
-function writeOrderFile(list){ try{ writeFileSync(orderFile(), JSON.stringify({order:list.slice(), set:appliedSet},null,2),'utf8'); return true; }catch{ return false; } }
-
-const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
-function loadOrderFile(env){ try { const j = JSON.parse(readFileSync(orderFile(),'utf8')); if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); } return true; } catch { return false; } }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet},null,2),'utf8'); return true; } catch { return false; } }
-loadOrderFile(process.env);
-loadProfilesFile(process.env);
+const baseOrder = ['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo'];
 
 const appliedSet = {};
+
+const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
+function writeOrderFile(list){ try{ const p=orderFile(); writeFileSync(p, JSON.stringify({order:list.slice(), set:appliedSet},null,2),'utf8'); console.error('[dbg-write] WROTE '+p+' order len='+list.length); return true; }catch(e){ console.error('[dbg-write] FAIL '+e.message); return false; } }
+function currentOrder(){ let out = baseOrder.slice(); try{ const j=JSON.parse(readFileSync(orderFile(),'utf8')); if(Array.isArray(j.order)&&j.order.length){
+      const known = new Set(j.order.filter(id=>PROVIDER_IDS.includes(id)));
+      const missing = baseOrder.filter(id=>!known.has(id));
+      out = missing.length ? [...j.order.slice(), ...missing] : j.order.slice();
+    } }catch{} return out; }
+function ensureOrderFileHasCloudru(){ try{ const p=orderFile(); const raw=readFileSync(p,'utf8'); if(!raw || !raw.trim()){ writeOrderFile(baseOrder); return; } const j=JSON.parse(raw); if(Array.isArray(j.order)&&!j.order.includes('cloudru')){ const known=new Set(j.order.filter(id=>PROVIDER_IDS.includes(id))); const out=[...j.order.slice(), ...baseOrder.filter(id=>!known.has(id))]; writeOrderFile(out); } }catch(e){ try{ writeOrderFile(baseOrder); }catch{} } }
+
+
+function loadOrderFile(env){ try { const raw = readFileSync(orderFile(),'utf8'); if (!raw || !raw.trim()){ ensureOrderFileHasCloudru(); return false; } const j = JSON.parse(raw); if (Array.isArray(j.order) && j.order.length) currentOrder(); if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); } return true; } catch { return false; } }
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet},null,2),'utf8'); return true; } catch { return false; } }
+loadOrderFile(process.env);
+ensureOrderFileHasCloudru();
 
 const profilesFile = () => process.env.CHAIN_PROFILES_FILE || 'chain-profiles.json';
 let profiles = {};
@@ -56,20 +63,20 @@ function sanitizeProfileName(n){ return profileNameRe.test(n) ? n : null; }
 
 export const keyEnv = id => ({
   groq:'GROQ_KEY_1 / GROQ_KEY_2', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
-  gigachat:'GIGACHAT_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
+  gigachat:'GIGACHAT_KEY', cloudru:'CLOUDRU_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
   opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'ENABLE_LLM7=1', kilo:'ENABLE_KILO=1'
 })[id] || '';
 const keyOneEnv = id => ({ groq:'GROQ_KEY_1', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
-  gigachat:'GIGACHAT_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
+  gigachat:'GIGACHAT_KEY', cloudru:'CLOUDRU_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
   opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'LLM7_KEY', kilo:'KILO_KEY' })[id] || '';
 const urlEnv = id => ({ groq:'GROQ_URL', surplus:'SURPLUS_URL', any:'ANYMODEL_URL', gemini:'GEMINI_URL',
-  gigachat:'GIGACHAT_URL', deepseek:'DEEPSEEK_URL', openrouter:'OPENROUTER_URL',
+  gigachat:'GIGACHAT_URL', cloudru:'CLOUDRU_URL', deepseek:'DEEPSEEK_URL', openrouter:'OPENROUTER_URL',
   opencode:'OPENCODE_URL', zai:'ZAI_URL', llm7:'LLM7_URL', kilo:'KILO_URL' })[id] || '';
 const modelEnv = id => ({ groq:'GROQ_MODEL', surplus:'SURPLUS_MODEL', any:'ANYMODEL_MODEL', gemini:'GEMINI_MODEL',
-  gigachat:'GIGACHAT_MODEL', deepseek:'DEEPSEEK_MODEL', openrouter:'OPENROUTER_MODEL',
+  gigachat:'GIGACHAT_MODEL', cloudru:'CLOUDRU_MODEL', deepseek:'DEEPSEEK_MODEL', openrouter:'OPENROUTER_MODEL',
   opencode:'OPENCODE_MODEL', zai:'ZAI_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL' })[id] || '';
 const enableEnv = id => ({ llm7:'ENABLE_LLM7', kilo:'ENABLE_KILO' })[id] || '';
-const providerHint = id => ({ groq:'ключ; free-tier 10 req/мин (gpt-oss-120b)', surplus:'ключ', any:'ключ; есть free-модели и роутер', gemini:'ключ; щедрый free-tier', gigachat:'ключ; работает из РФ (Sber Studio, freemium)', deepseek:'ключ; prepaid, free-уровня нет — низк. приоритет', openrouter:'ключ; :free варианты без кредитов', zai:'ключ/часто без карты; работает из РФ, GLM-Flash', opencode:'ключ (анонимный header-обход мёртв — 400)', llm7:'без ключа (keyless free-tier)', kilo:'без ключа/flag, free-tier' })[id] || '';
+const providerHint = id => ({ groq:'ключ; free-tier 10 req/мин (gpt-oss-120b)', surplus:'ключ', any:'ключ; есть free-модели и роутер', gemini:'ключ; щедрый free-tier', gigachat:'ключ; работает из РФ (Sber Studio, freemium)', cloudru:'ключ; бесплатная GigaChat 700Б, работает из РФ (cloud.ru)', deepseek:'ключ; prepaid, free-уровня нет — низк. приоритет', openrouter:'ключ; :free варианты без кредитов', zai:'ключ/часто без карты; работает из РФ, GLM-Flash', opencode:'ключ (анонимный header-обход мёртв — 400)', llm7:'без ключа (keyless free-tier)', kilo:'без ключа/flag, free-tier' })[id] || '';
 
 function applySlotValue(env, id, value){
   if (!id || !PROVIDER_IDS.includes(id)) return false;
@@ -117,6 +124,8 @@ function slotsOf(env){
       keys:k1(env.GEMINI_KEY) },
     gigachat: { n:'GigaChat',  u:u('gigachat','https://gigachat.devices.sberbank.ru/api/v1/chat/completions'),
       keys:k1(env.GIGACHAT_KEY) },
+    cloudru:  { n:'Cloud.ru',  u:u('cloudru','https://foundation-models.api.cloud.ru/v1'),
+      keys:k1(env.CLOUDRU_KEY) },
     deepseek: { n:'DeepSeek',  u:u('deepseek','https://api.deepseek.com/chat/completions'),
       keys:k1(env.DEEPSEEK_KEY) },
     openrouter:{n:'OpenRouter',u:u('openrouter','https://openrouter.ai/api/v1/chat/completions'),
@@ -144,6 +153,7 @@ function modelOf(env,id){
   if (id==='any')     return env.ANYMODEL_MODEL || 'ds/deepseek-v4-flash';
   if (id==='gemini')  return env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
   if (id==='gigachat')return env.GIGACHAT_MODEL || 'GigaChat:latest';
+  if (id==='cloudru') return env.CLOUDRU_MODEL || 'GigaChat:latest';
   if (id==='deepseek')return env.DEEPSEEK_MODEL || 'deepseek-chat';
   if (id==='openrouter')return env.OPENROUTER_MODEL || 'openrouter/free';
   if (id==='zai')     return env.ZAI_MODEL || 'glm-4.7-flash';
@@ -232,7 +242,8 @@ function snapshotOf(env){
     order: currentOrder().slice(),
     flags: { llm7: (env.ENABLE_LLM7==='1'), kilo: (env.ENABLE_KILO==='1') },
     profiles: Object.keys(profiles),
-    activeProfile: activeProfile || null
+    activeProfile: activeProfile || null,
+    persistedOrderFile: orderFile()
   };
 }
 
@@ -242,15 +253,15 @@ function configHtml(env, applied){
   const snap = snapshotOf(env);
   const opts = snap.providers.map(p => `<option value="${htmlEscape(p.id)}">${htmlEscape(p.name)}</option>`).join('');
   const pal = snap.providers.map(p => {
-    const st = p.active ? `<b style="color:#1a7f37">● ${htmlEscape(p.name)}</b>` : `<span style="color:#b00">○ ${htmlEscape(p.name)}</span>`;
+    const st = p.active ? `<b style="color:#1a7f37">в—Џ ${htmlEscape(p.name)}</b>` : `<span style="color:#b00">в—‹ ${htmlEscape(p.name)}</span>`;
     return `<div class="slot ${p.active?'':'off'}" data-id="${htmlEscape(p.id)}">`+
       `<span class="nm">${st}</span><span class="md"><small>${htmlEscape(p.model)}</small></span>`+
       `<span class="env"><code>${htmlEscape(p.env)}</code></span>`+
-      `<button type="button" data-add="${htmlEscape(p.id)}">в очередь</button></div>`;
+      `<button type="button" data-add="${htmlEscape(p.id)}">РІ РѕС‡РµСЂРµРґСЊ</button></div>`;
   }).join('\n');
-  const rlist = snap.chain.map(t => `<div class="li"><span class="idx">•</span><span class="nm"><b>${htmlEscape(t.name)}</b> <small>${htmlEscape(t.model)}</small></span><span class="st">${t.hasKey?'с ключом':'без ключа (анонимно/пропуск)'}</span></div>`).join('\n');
+  const rlist = snap.chain.map(t => `<div class="li"><span class="idx">вЂў</span><span class="nm"><b>${htmlEscape(t.name)}</b> <small>${htmlEscape(t.model)}</small></span><span class="st">${t.hasKey?'СЃ РєР»СЋС‡РѕРј':'Р±РµР· РєР»СЋС‡Р° (Р°РЅРѕРЅРёРјРЅРѕ/РїСЂРѕРїСѓСЃРє)'}</span></div>`).join('\n');
   const cur = snap.order.join(', ');
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Agent7XP — настройка провайдеров</title>
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Agent7XP вЂ” РЅР°СЃС‚СЂРѕР№РєР° РїСЂРѕРІР°Р№РґРµСЂРѕРІ</title>
 <style>
 :root{--ink:#17212b;--paper:#f4f1e8;--card:#ffffff;--line:#e0d9cc;--line2:#d6cfc0;--muted:#5f6d7b;--active:#1f6b4a;--active-bg:#e6f3ea;--skip:#a3332a;--skip-bg:#f9e8e5;--accent:#c03716;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 *{box-sizing:border-box}
@@ -304,29 +315,29 @@ footer{margin-top:22px;color:var(--muted);font-size:12.5px}
 footer a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
 input::placeholder{color:#7c8793;opacity:1}
 </style></head><body>
-<h1>Agent7XP — настройка провайдеров</h1>
-<p class="lede">Одна очередь на все режимы («Быстро/Обычно/Тщательно»). Слева — пишешь ключ и адрес провайдера вместе и выбираешь очередь, справа — смотришь, что реально пойдёт в ход. Без ключа/флага маршрут пропускается и не тратит попытку.</p>
+<h1>Agent7XP вЂ” РЅР°СЃС‚СЂРѕР№РєР° РїСЂРѕРІР°Р№РґРµСЂРѕРІ</h1>
+<p class="lede">РћРґРЅР° РѕС‡РµСЂРµРґСЊ РЅР° РІСЃРµ СЂРµР¶РёРјС‹ (В«Р‘С‹СЃС‚СЂРѕ/РћР±С‹С‡РЅРѕ/РўС‰Р°С‚РµР»СЊРЅРѕВ»). РЎР»РµРІР° вЂ” РїРёС€РµС€СЊ РєР»СЋС‡ Рё Р°РґСЂРµСЃ РїСЂРѕРІР°Р№РґРµСЂР° РІРјРµСЃС‚Рµ Рё РІС‹Р±РёСЂР°РµС€СЊ РѕС‡РµСЂРµРґСЊ, СЃРїСЂР°РІР° вЂ” СЃРјРѕС‚СЂРёС€СЊ, С‡С‚Рѕ СЂРµР°Р»СЊРЅРѕ РїРѕР№РґС‘С‚ РІ С…РѕРґ. Р‘РµР· РєР»СЋС‡Р°/С„Р»Р°РіР° РјР°СЂС€СЂСѓС‚ РїСЂРѕРїСѓСЃРєР°РµС‚СЃСЏ Рё РЅРµ С‚СЂР°С‚РёС‚ РїРѕРїС‹С‚РєСѓ.</p>
 <div class="cols">
- <div class="col"><h2>Очередь — выбрать</h2>
-  <div class="row"><label>Провайдер</label><select id="pid">${opts}</select></div>
-  <div class="row"><label>Ключ|адрес [|модель]</label><input id="kv" class="grow" placeholder="sk-xxx|https://api.example/v1/chat/completions"></div>
-  <div class="row"><button type="button" class="pri" id="setkey">Задать ключ и адрес</button><span class="muted" style="font-size:11px">одно поле: сначала ключ, потом | и адрес, потом | и модель (если надо)</span></div>
-  <div class="row"><button type="button" class="pri" id="preset">Рекомендуемый порядок — РФ</button><span class="muted" style="font-size:12px">впишет порядок; «Применить» сохранит</span></div>
-  <div class="row stack"><div style="flex:1 1 150px">Профиль проекта</div><div style="flex:2 1 220px"><input id="pname" placeholder="имя проекта (lat, -, _)"></div><div style="flex:0 0 auto"><button type="button" id="psave">Сохранить профиль</button></div><div style="flex:1 1 180px"><select id="psel"></select></div><div style="flex:0 0 auto"><button type="button" id="puse">Загрузить</button></div></div>
-  <div class="row"><span class="muted" style="font-size:11.5px" id="pstat">Профили хранят свою очередь и ключи отдельно от активной конфигурации.</span></div>
-  <div class="row"><label style="font-size:12px"><input type="checkbox" id="flg-llm7" style="width:auto"> LLM7 (анонимный fallback)</label><label style="font-size:12px;margin-left:8px"><input type="checkbox" id="flg-kilo" style="width:auto"> Kilo (анонимный fallback)</label></div>
+ <div class="col"><h2>РћС‡РµСЂРµРґСЊ вЂ” РІС‹Р±СЂР°С‚СЊ</h2>
+  <div class="row"><label>РџСЂРѕРІР°Р№РґРµСЂ</label><select id="pid">${opts}</select></div>
+  <div class="row"><label>РљР»СЋС‡|Р°РґСЂРµСЃ [|РјРѕРґРµР»СЊ]</label><input id="kv" class="grow" placeholder="sk-xxx|https://api.example/v1/chat/completions"></div>
+  <div class="row"><button type="button" class="pri" id="setkey">Р—Р°РґР°С‚СЊ РєР»СЋС‡ Рё Р°РґСЂРµСЃ</button><span class="muted" style="font-size:11px">РѕРґРЅРѕ РїРѕР»Рµ: СЃРЅР°С‡Р°Р»Р° РєР»СЋС‡, РїРѕС‚РѕРј | Рё Р°РґСЂРµСЃ, РїРѕС‚РѕРј | Рё РјРѕРґРµР»СЊ (РµСЃР»Рё РЅР°РґРѕ)</span></div>
+  <div class="row"><button type="button" class="pri" id="preset">Р РµРєРѕРјРµРЅРґСѓРµРјС‹Р№ РїРѕСЂСЏРґРѕРє вЂ” Р Р¤</button><span class="muted" style="font-size:12px">РІРїРёС€РµС‚ РїРѕСЂСЏРґРѕРє; В«РџСЂРёРјРµРЅРёС‚СЊВ» СЃРѕС…СЂР°РЅРёС‚</span></div>
+  <div class="row stack"><div style="flex:1 1 150px">РџСЂРѕС„РёР»СЊ РїСЂРѕРµРєС‚Р°</div><div style="flex:2 1 220px"><input id="pname" placeholder="РёРјСЏ РїСЂРѕРµРєС‚Р° (lat, -, _)"></div><div style="flex:0 0 auto"><button type="button" id="psave">РЎРѕС…СЂР°РЅРёС‚СЊ РїСЂРѕС„РёР»СЊ</button></div><div style="flex:1 1 180px"><select id="psel"></select></div><div style="flex:0 0 auto"><button type="button" id="puse">Р—Р°РіСЂСѓР·РёС‚СЊ</button></div></div>
+  <div class="row"><span class="muted" style="font-size:11.5px" id="pstat">РџСЂРѕС„РёР»Рё С…СЂР°РЅСЏС‚ СЃРІРѕСЋ РѕС‡РµСЂРµРґСЊ Рё РєР»СЋС‡Рё РѕС‚РґРµР»СЊРЅРѕ РѕС‚ Р°РєС‚РёРІРЅРѕР№ РєРѕРЅС„РёРіСѓСЂР°С†РёРё.</span></div>
+  <div class="row"><label style="font-size:12px"><input type="checkbox" id="flg-llm7" style="width:auto"> LLM7 (Р°РЅРѕРЅРёРјРЅС‹Р№ fallback)</label><label style="font-size:12px;margin-left:8px"><input type="checkbox" id="flg-kilo" style="width:auto"> Kilo (Р°РЅРѕРЅРёРјРЅС‹Р№ fallback)</label></div>
   <div id="pal"></div>
-  <label style="margin-top:8px;font-size:12.5px">Поле очереди (id через запятую):<br><input id="cur" value="${htmlEscape(cur)}"></label>
-  <div class="row"><button type="button" class="pri" id="apply">Применить очередь</button><button type="button" id="reset">Сбросить по умолчанию</button></div>
+  <label style="margin-top:8px;font-size:12.5px">РџРѕР»Рµ РѕС‡РµСЂРµРґРё (id С‡РµСЂРµР· Р·Р°РїСЏС‚СѓСЋ):<br><input id="cur" value="${htmlEscape(cur)}"></label>
+  <div class="row"><button type="button" class="pri" id="apply">РџСЂРёРјРµРЅРёС‚СЊ РѕС‡РµСЂРµРґСЊ</button><button type="button" id="reset">РЎР±СЂРѕСЃРёС‚СЊ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ</button></div>
  </div>
- <div class="col"><h2>Смотреть — что реально пойдёт в ход</h2>
-  <p class="muted" style="font-size:11.5px">Эффективная очередь: как шлюз пробует сейчас (после гейтинга ключа/флага и с адресами из env). Настройка — левая колонка.</p>
+ <div class="col"><h2>РЎРјРѕС‚СЂРµС‚СЊ вЂ” С‡С‚Рѕ СЂРµР°Р»СЊРЅРѕ РїРѕР№РґС‘С‚ РІ С…РѕРґ</h2>
+  <p class="muted" style="font-size:11.5px">Р­С„С„РµРєС‚РёРІРЅР°СЏ РѕС‡РµСЂРµРґСЊ: РєР°Рє С€Р»СЋР· РїСЂРѕР±СѓРµС‚ СЃРµР№С‡Р°СЃ (РїРѕСЃР»Рµ РіРµР№С‚РёРЅРіР° РєР»СЋС‡Р°/С„Р»Р°РіР° Рё СЃ Р°РґСЂРµСЃР°РјРё РёР· env). РќР°СЃС‚СЂРѕР№РєР° вЂ” Р»РµРІР°СЏ РєРѕР»РѕРЅРєР°.</p>
   <div class="chain" id="chain">${rlist}</div>
-  <h2 style="margin:12px 0 6px">Настроенная очередь (переставить)</h2>
+  <h2 style="margin:12px 0 6px">РќР°СЃС‚СЂРѕРµРЅРЅР°СЏ РѕС‡РµСЂРµРґСЊ (РїРµСЂРµСЃС‚Р°РІРёС‚СЊ)</h2>
   <div id="list"></div>
  </div>
 </div>
-<p><a href="/config.json" target="_blank">config.json (машиночитаемый)</a> &middot; /health — 200.</p>
+<p><a href="/config.json" target="_blank">config.json (РјР°С€РёРЅРѕС‡РёС‚Р°РµРјС‹Р№)</a> &middot; /health вЂ” 200.</p>
 <p id="ok" class="muted"></p>
 <script>
 const tok = new URLSearchParams(location.search).get('token')||'';
@@ -342,47 +353,47 @@ const pal = document.getElementById('pal');
 const RECOMMENDED = ['gemini','groq','zai','gigachat','anymodel','openrouter','surplus','deepseek','opencode','llm7','kilo'];
 let order = ${JSON.stringify(snap.order)};
 function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function renderProviders(){ pal.innerHTML = (window.__providers||[]).map(p=>{ const st = p.active?'<b style="color:#1a7f37">● '+esc(p.name)+'</b>':'<span style="color:#b00">○ '+esc(p.name)+'</span>'; const h = p.hint?'<span class="hint">'+esc(p.hint)+'</span>':''; return '<div class="slot '+(p.active?'':'off')+'" data-id="'+esc(p.id)+'"><span class="nm">'+st+'</span>'+h+'<span class="md"><small>'+esc(p.model)+'</small></span><span class="env"><code>'+esc(p.env)+'</code></span><button type="button" data-add="'+esc(p.id)+'">в очередь</button></div>'; }).join(''); }
+function renderProviders(){ pal.innerHTML = (window.__providers||[]).map(p=>{ const st = p.active?'<b style="color:#1a7f37">в—Џ '+esc(p.name)+'</b>':'<span style="color:#b00">в—‹ '+esc(p.name)+'</span>'; const h = p.hint?'<span class="hint">'+esc(p.hint)+'</span>':''; return '<div class="slot '+(p.active?'':'off')+'" data-id="'+esc(p.id)+'"><span class="nm">'+st+'</span>'+h+'<span class="md"><small>'+esc(p.model)+'</small></span><span class="env"><code>'+esc(p.env)+'</code></span><button type="button" data-add="'+esc(p.id)+'">РІ РѕС‡РµСЂРµРґСЊ</button></div>'; }).join(''); }
 function setOrderFromPreset(){ cur.value = RECOMMENDED.join(', '); order = RECOMMENDED.slice(); renderList(); }
-function renderList(){ renderProviders(); list.innerHTML = (order.length?order:[]).map((id,i)=>{ const p = window.__providers.find(x=>x.id===id); if(!p)return ''; const st = p.active?'активен':'пропуск (нет ключа/флага)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">▲</button><button type="button" data-act="down" data-i="'+i+'">▼</button><button type="button" data-act="del" data-i="'+i+'">✕</button></span></div>'; }).join(''); }
+function renderList(){ renderProviders(); list.innerHTML = (order.length?order:[]).map((id,i)=>{ const p = window.__providers.find(x=>x.id===id); if(!p)return ''; const st = p.active?'Р°РєС‚РёРІРµРЅ':'РїСЂРѕРїСѓСЃРє (РЅРµС‚ РєР»СЋС‡Р°/С„Р»Р°РіР°)'; return '<div class="li" data-id="'+id+'"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+p.name+'</b> <small>'+p.model+'</small></span><span class="st">'+st+'</span><span class="ctl"><button type="button" data-act="up" data-i="'+i+'">в–І</button><button type="button" data-act="down" data-i="'+i+'">в–ј</button><button type="button" data-act="del" data-i="'+i+'">вњ•</button></span></div>'; }).join(''); }
 document.getElementById('pal').onclick = e => { const b=e.target.closest('button[data-add]'); if(!b)return; const id=b.dataset.add; if(!order.includes(id)){ order.push(id); cur.value = order.join(', '); renderList(); } };
 document.getElementById('list').onclick = e => { const b=e.target.closest('button[data-act]'); if(!b)return; const i=+b.dataset.i; const act=b.dataset.act; if(act==='del'){ order.splice(i,1); } else if(act==='up'&&i>0){ const t=order[i-1]; order[i-1]=order[i]; order[i]=t; } else if(act==='down'&&i<order.length-1){ const t=order[i+1]; order[i+1]=order[i]; order[i]=t; } else return; cur.value = order.join(', '); renderList(); };
 document.getElementById('setkey').onclick = async () => {
   const id = document.getElementById('pid').value;
   const v = document.getElementById('kv').value.trim();
   const ok = document.getElementById('ok');
-  if(!v){ ok.textContent = 'Пусто — введи ключ|адрес.'; return; }
+  if(!v){ ok.textContent = 'РџСѓСЃС‚Рѕ вЂ” РІРІРµРґРё РєР»СЋС‡|Р°РґСЂРµСЃ.'; return; }
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:v}})});
-  ok.textContent = r.ok ? ('Задано для '+id+': '+v) : ('Ошибка '+r.status);
+  ok.textContent = r.ok ? ('Р—Р°РґР°РЅРѕ РґР»СЏ '+id+': '+v) : ('РћС€РёР±РєР° '+r.status);
   if(r.ok) await refresh();
 };
 document.getElementById('apply').onclick = async () => { await send(cur.value); };
 document.getElementById('reset').onclick = () => { window.location.reload(); };
 document.getElementById('preset').onclick = setOrderFromPreset;
 function flagsToJSON(){ return {llm7:document.getElementById('flg-llm7').checked?'1':'0', kilo:document.getElementById('flg-kilo').checked?'1':'0'}; }
-async function toggleFlag(id, on){ const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:on?'1':'0'}})}); if(r.ok) await refresh(); else document.getElementById('ok').textContent = 'Ошибка '+r.status; }
+async function toggleFlag(id, on){ const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:on?'1':'0'}})}); if(r.ok) await refresh(); else document.getElementById('ok').textContent = 'РћС€РёР±РєР° '+r.status; }
 document.getElementById('flg-llm7').onchange = e => toggleFlag('llm7', e.target.checked);
 document.getElementById('flg-kilo').onchange = e => toggleFlag('kilo', e.target.checked);
 function psync(){
   const p = window.__profiles||{names:[],active:null};
   const sel = document.getElementById('psel');
-  if (sel){ sel.innerHTML = ['<option value="">— профиль —</option>'].concat((p.names||[]).map(n=>'<option value="'+esc(n)+'">'+esc(n)+(n===p.active?' (активный)':'')+'</option>')).join(''); sel.value = p.active||''; }
-  document.getElementById('pstat').textContent = p.active ? ('Активный профиль: '+p.active) : 'Ни один профиль не загружен — правка идёт в рабочую конфигурацию.';
+  if (sel){ sel.innerHTML = ['<option value="">вЂ” РїСЂРѕС„РёР»СЊ вЂ”</option>'].concat((p.names||[]).map(n=>'<option value="'+esc(n)+'">'+esc(n)+(n===p.active?' (Р°РєС‚РёРІРЅС‹Р№)':'')+'</option>')).join(''); sel.value = p.active||''; }
+  document.getElementById('pstat').textContent = p.active ? ('РђРєС‚РёРІРЅС‹Р№ РїСЂРѕС„РёР»СЊ: '+p.active) : 'РќРё РѕРґРёРЅ РїСЂРѕС„РёР»СЊ РЅРµ Р·Р°РіСЂСѓР¶РµРЅ вЂ” РїСЂР°РІРєР° РёРґС‘С‚ РІ СЂР°Р±РѕС‡СѓСЋ РєРѕРЅС„РёРіСѓСЂР°С†РёСЋ.';
 }
 document.getElementById('psave').onclick = async ()=>{
   const n = document.getElementById('pname').value.trim();
   const ok = document.getElementById('ok');
-  if(!n){ ok.textContent='Дай имя профилю.'; return; }
+  if(!n){ ok.textContent='Р”Р°Р№ РёРјСЏ РїСЂРѕС„РёР»СЋ.'; return; }
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({profile:n})});
-  ok.textContent = r.ok ? ('Профиль сохранён: '+n) : ('Ошибка '+r.status);
+  ok.textContent = r.ok ? ('РџСЂРѕС„РёР»СЊ СЃРѕС…СЂР°РЅС‘РЅ: '+n) : ('РћС€РёР±РєР° '+r.status);
   if(r.ok){ document.getElementById('pname').value=''; window.__profiles = (await (await fetch('/config.json'+q)).json()).profiles||window.__profiles; psync(); }
 };
 document.getElementById('puse').onclick = async ()=>{
   const n = document.getElementById('psel').value;
   const ok = document.getElementById('ok');
-  if(!n){ ok.textContent='Выбери профиль.'; return; }
+  if(!n){ ok.textContent='Р’С‹Р±РµСЂРё РїСЂРѕС„РёР»СЊ.'; return; }
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({use:n})});
-  ok.textContent = r.ok ? ('Загружен профиль: '+n) : ('Ошибка '+r.status);
+  ok.textContent = r.ok ? ('Р—Р°РіСЂСѓР¶РµРЅ РїСЂРѕС„РёР»СЊ: '+n) : ('РћС€РёР±РєР° '+r.status);
   if(r.ok) await refresh();
 };
 function syncFlags(){ const f = window.__flags||{}; document.getElementById('flg-llm7').checked = f.llm7===true||f.llm7==='1'; document.getElementById('flg-kilo').checked = f.kilo===true||f.kilo==='1'; }
@@ -390,7 +401,7 @@ async function send(v){
   const ids = v.split(/[,\s]+/).filter(Boolean).join(',');
   const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:ids})});
   const ok = document.getElementById('ok');
-  ok.textContent = r.ok ? ('Применено: '+ids) : ('Ошибка '+r.status);
+  ok.textContent = r.ok ? ('РџСЂРёРјРµРЅРµРЅРѕ: '+ids) : ('РћС€РёР±РєР° '+r.status);
   if(r.ok) await refresh();
 }
 async function refresh(){
@@ -399,7 +410,7 @@ async function refresh(){
   if(Array.isArray(j.order)) order = j.order;
   cur.value = order.join(', ');
   if(j.providers) window.__providers = j.providers;
-  if(j.chain){ const c = document.getElementById('chain'); if(c) c.innerHTML = (j.chain).map(t=>'<div class="li"><span class="idx">•</span><span class="nm"><b>'+esc(t.name)+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'с ключом':'без ключа (анонимно/пропуск)')+'</span></div>').join(''); }
+  if(j.chain){ const c = document.getElementById('chain'); if(c) c.innerHTML = (j.chain).map(t=>'<div class="li"><span class="idx">вЂў</span><span class="nm"><b>'+esc(t.name)+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'СЃ РєР»СЋС‡РѕРј':'Р±РµР· РєР»СЋС‡Р° (Р°РЅРѕРЅРёРјРЅРѕ/РїСЂРѕРїСѓСЃРє)')+'</span></div>').join(''); }
   if(j.flags) window.__flags = j.flags;
   syncFlags();
   if (j.profiles) window.__profiles = j.profiles;
@@ -432,11 +443,11 @@ export function createGateway(env, request = fetch) {
       const url = new URL(req.url,'http://x');
       if (req.method === 'GET' && req.url === '/health') return json(res,200,{ok:true});
       if (url.pathname === '/config.json') {
-        if (!tokenOk(req,clients)) return fail(res,401,'Неверный токен Agent7XP.');
+        if (!tokenOk(req,clients)) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
         return json(res,200,snapshotOf(env));
       }
       if (url.pathname === '/config') {
-        if (!tokenOk(req,clients)) return fail(res,401,'Неверный токен Agent7XP.');
+        if (!tokenOk(req,clients)) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
         if (req.method === 'GET') { res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(configHtml(env,false)); }
         if (req.method === 'POST') {
           let body = '';
@@ -446,7 +457,7 @@ export function createGateway(env, request = fetch) {
           if (j && typeof j === 'object'){
             if ('profile' in j){
               const name = sanitizeProfileName(String(j.profile));
-              if (!name) return fail(res,400,'Имя профиля: латиница/цифры/-/_ до 48 символов.');
+              if (!name) return fail(res,400,'РРјСЏ РїСЂРѕС„РёР»СЏ: Р»Р°С‚РёРЅРёС†Р°/С†РёС„СЂС‹/-/_ РґРѕ 48 СЃРёРјРІРѕР»РѕРІ.');
               profiles[name] = {order:currentOrder().slice(), set:Object.assign({},appliedSet)};
               activeProfile = name; saveOrderFile(); saveProfilesFile();
               res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
@@ -454,11 +465,11 @@ export function createGateway(env, request = fetch) {
             }
             if ('use' in j){
               const name = sanitizeProfileName(String(j.use));
-              if (!name) return fail(res,404,'Профиль не найден: '+String(j.use));
+              if (!name) return fail(res,404,'РџСЂРѕС„РёР»СЊ РЅРµ РЅР°Р№РґРµРЅ: '+String(j.use));
               let entry = null;
               try { const pf = JSON.parse(readFileSync(profilesFile(),'utf8')); if (pf && pf.profiles && pf.profiles[name]) entry = pf.profiles[name]; } catch {}
               if (!entry && profiles[name]) entry = profiles[name];
-              if (!entry) return fail(res,404,'Профиль не найден: '+name);
+              if (!entry) return fail(res,404,'РџСЂРѕС„РёР»СЊ РЅРµ РЅР°Р№РґРµРЅ: '+name);
               const out2 = [], seen2 = new Set();
               if (Array.isArray(entry.order)) for (const raw of entry.order){ const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !seen2.has(id)){ seen2.add(id); out2.push(id); } }
               for (const id of baseOrder){ if (!seen2.has(id)){ seen2.add(id); out2.push(id); } }
@@ -482,16 +493,16 @@ export function createGateway(env, request = fetch) {
           res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
           return res.end(JSON.stringify({ok:true,order:currentOrder().slice(),chain:snapshotOf(env).chain,persisted:saveOrderFile(),activeProfile:activeProfile,note:'order is single for all tiers; set.{id}=key|url[|model] or \'-/!\' to clear; profile: name saves, use: name loads.'}));
         }
-        return fail(res,405,'Метод не поддерживается.');
+        return fail(res,405,'РњРµС‚РѕРґ РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚СЃСЏ.');
       }
       const client = clients.get(req.headers.authorization);
-      if (!client) return fail(res,401,'Неверный токен Agent7XP.');
+      if (!client) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
       if (req.method === 'GET' && req.url === '/v1/models')
         return json(res,200,{object:'list',data:['agent-fast','agent-normal','agent-deep'].map(id=>({id,object:'model'}))});
       if (req.method !== 'POST' || req.url !== '/v1/chat/completions')
-        return fail(res,404,'Неизвестный адрес.');
+        return fail(res,404,'РќРµРёР·РІРµСЃС‚РЅС‹Р№ Р°РґСЂРµСЃ.');
       if (Date.now()-client.start >= 60000) Object.assign(client,{start:Date.now(),count:0});
-      if (++client.count > rpm || active >= 12) return fail(res,429,'Лимит запросов. Повторите через минуту.');
+      if (++client.count > rpm || active >= 12) return fail(res,429,'Р›РёРјРёС‚ Р·Р°РїСЂРѕСЃРѕРІ. РџРѕРІС‚РѕСЂРёС‚Рµ С‡РµСЂРµР· РјРёРЅСѓС‚Сѓ.');
       active++;
       const abort = new AbortController();
       res.on('close',()=>abort.abort());
@@ -500,7 +511,7 @@ export function createGateway(env, request = fetch) {
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
-          if (size > 256*1024) return fail(res,413,'Слишком большой контекст. Начните новый чат.');
+          if (size > 256*1024) return fail(res,413,'РЎР»РёС€РєРѕРј Р±РѕР»СЊС€РѕР№ РєРѕРЅС‚РµРєСЃС‚. РќР°С‡РЅРёС‚Рµ РЅРѕРІС‹Р№ С‡Р°С‚.');
           chunks.push(chunk);
         }
         const body = JSON.parse(Buffer.concat(chunks).toString());
@@ -508,7 +519,7 @@ export function createGateway(env, request = fetch) {
         if (!plan || !Array.isArray(body.messages) || !body.messages.length ||
             body.messages.length > 128 || !body.messages.every(m=>m &&
               ['system','user','assistant'].includes(m.role) && typeof m.content === 'string'))
-          return fail(res,400,'Проверьте режим и сообщения.');
+          return fail(res,400,'РџСЂРѕРІРµСЂСЊС‚Рµ СЂРµР¶РёРј Рё СЃРѕРѕР±С‰РµРЅРёСЏ.');
         const stream = body.stream === true;
         const messages = body.messages.map(({role,content})=>({role,content}));
         const max_tokens = Number.isInteger(body.max_tokens) && body.max_tokens > 0
@@ -555,14 +566,14 @@ export function createGateway(env, request = fetch) {
             console.warn(target.name,'connection or response failed');
           }
         }
-        return fail(res,502,'Ни один провайдер не ответил.');
+        return fail(res,502,'РќРё РѕРґРёРЅ РїСЂРѕРІР°Р№РґРµСЂ РЅРµ РѕС‚РІРµС‚РёР».');
       } catch {
-        if (!res.headersSent) fail(res,400,'Ошибка запроса.');
+        if (!res.headersSent) fail(res,400,'РћС€РёР±РєР° Р·Р°РїСЂРѕСЃР°.');
         else res.destroy();
       } finally { active--; }
     } catch (err) {
       try { console.error('GWERR', err && err.stack || err); } catch {}
-      if (!res.headersSent) fail(res,500,'Внутренняя ошибка.');
+      if (!res.headersSent) fail(res,500,'Р’РЅСѓС‚СЂРµРЅРЅСЏСЏ РѕС€РёР±РєР°.');
       else res.destroy();
     }
   });

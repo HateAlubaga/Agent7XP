@@ -1,21 +1,22 @@
 {
   "profiles": {
-    "delta": {
+    "vpn": {
       "order": [
         "groq",
-        "llm7",
         "surplus",
         "any",
         "gemini",
         "gigachat",
+        "cloudru",
         "deepseek",
         "openrouter",
         "zai",
         "opencode",
+        "llm7",
         "kilo"
       ],
       "set": {}
     }
   },
-  "active": "delta"
+  "active": "vpn"
 }
