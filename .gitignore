@@ -26,3 +26,10 @@ Desktop.ini
 
 agent7xp.chain-order.json
 chain-order.json
+tfg*.js
+tfg.key.json
+burst*.js
+*.chain-order.json
+*.chain-profiles.json
+dbg*.txt
+prof*.js
