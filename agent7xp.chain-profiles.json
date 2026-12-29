@@ -1,0 +1,21 @@
+{
+  "profiles": {
+    "delta": {
+      "order": [
+        "groq",
+        "llm7",
+        "surplus",
+        "any",
+        "gemini",
+        "gigachat",
+        "deepseek",
+        "openrouter",
+        "zai",
+        "opencode",
+        "kilo"
+      ],
+      "set": {}
+    }
+  },
+  "active": "delta"
+}

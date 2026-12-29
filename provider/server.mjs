@@ -9,23 +9,50 @@ const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','zai','opencode','llm7','kilo'];
 
 const baseOrder = ['groq','surplus','any','gemini','gigachat','deepseek','openrouter','zai','opencode','llm7','kilo'];
-const chainOrder = baseOrder.slice();
+function currentOrder(){ try{ const j=JSON.parse(readFileSync(orderFile(),'utf8')); if(Array.isArray(j.order)&&j.order.length) return j.order.slice(); }catch{} return baseOrder.slice(); }
+function writeOrderFile(list){ try{ writeFileSync(orderFile(), JSON.stringify({order:list.slice(), set:appliedSet},null,2),'utf8'); return true; }catch{ return false; } }
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
-function loadOrderFile(env){
+function loadOrderFile(env){ try { const j = JSON.parse(readFileSync(orderFile(),'utf8')); if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); } return true; } catch { return false; } }
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet},null,2),'utf8'); return true; } catch { return false; } }
+loadOrderFile(process.env);
+loadProfilesFile(process.env);
+
+const appliedSet = {};
+
+const profilesFile = () => process.env.CHAIN_PROFILES_FILE || 'chain-profiles.json';
+let profiles = {};
+let activeProfile = null;
+const profileNameRe = /^[A-Za-z0-9_-]{1,48}$/;
+function loadProfilesFile(env){
   try {
-    const j = JSON.parse(readFileSync(orderFile(),'utf8'));
-    const list = Array.isArray(j.order) ? j.order : (Array.isArray(j.fast) ? j.fast : null);
-    if (list) { chainOrder.length = 0; chainOrder.push(...applyOrder(list)); }
-    if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); }
-    return true;
+    const j = JSON.parse(readFileSync(profilesFile(),'utf8'));
+    if (j && typeof j === 'object') {
+      if (j.profiles && typeof j.profiles === 'object') profiles = j.profiles;
+      if (typeof j.active === 'string' && profiles[j.active]) { activeProfile = j.active; applyProfile(env, profiles[j.active], false); }
+      else activeProfile = null;
+      return true;
+    }
   } catch {}
   return false;
 }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:chainOrder.slice(), set:appliedSet},null,2),'utf8'); return true; } catch { return false; } }
-loadOrderFile(process.env);
-
-const appliedSet = {};
+function saveProfilesFile(){ try { writeFileSync(profilesFile(), JSON.stringify({profiles, active:activeProfile||null},null,2),'utf8'); return true; } catch { return false; } }
+function applyProfile(env, p, persist){
+  let changed = false;
+  if (p && typeof p === 'object') {
+    if (Array.isArray(p.order) && p.order.length) {
+      const out = [];
+      const seen = new Set();
+      for (const raw of p.order){ const id = String(raw).trim(); if (id && PROVIDER_IDS.includes(id) && !seen.has(id)){ seen.add(id); out.push(id); } }
+      for (const id of baseOrder){ if (!seen.has(id)){ seen.add(id); out.push(id); } }
+      if (out.length) writeOrderFile(out), changed = true;
+    }
+    if (p.set && typeof p.set === 'object') for (const [id,v] of Object.entries(p.set)) { applySlotValue(env, String(id), v); changed = true; }
+  }
+  if (persist && changed) { saveOrderFile(); saveProfilesFile(); }
+  return changed;
+}
+function sanitizeProfileName(n){ return profileNameRe.test(n) ? n : null; }
 
 export const keyEnv = id => ({
   groq:'GROQ_KEY_1 / GROQ_KEY_2', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
@@ -128,7 +155,7 @@ function modelOf(env,id){
 
 function chainOf(env){
   const ones = slotsOf(env);
-  return chainOrder.flatMap(id => {
+  return currentOrder().flatMap(id => {
     const s = ones[id];
     if (!s) return [];
     if (s.keys.length) return s.keys.map(k => mk(s.n,s.u,modelOf(env,id),k,s.hdr));
@@ -202,8 +229,10 @@ function snapshotOf(env){
       };
     }),
     chain: chainOf(env).map(t => ({ name:t.name, model:t.model, hasKey:!!t.key })),
-    order: chainOrder.slice(),
-    flags: { llm7: (env.ENABLE_LLM7==='1'), kilo: (env.ENABLE_KILO==='1') }
+    order: currentOrder().slice(),
+    flags: { llm7: (env.ENABLE_LLM7==='1'), kilo: (env.ENABLE_KILO==='1') },
+    profiles: Object.keys(profiles),
+    activeProfile: activeProfile || null
   };
 }
 
@@ -282,7 +311,9 @@ input::placeholder{color:#7c8793;opacity:1}
   <div class="row"><label>Провайдер</label><select id="pid">${opts}</select></div>
   <div class="row"><label>Ключ|адрес [|модель]</label><input id="kv" class="grow" placeholder="sk-xxx|https://api.example/v1/chat/completions"></div>
   <div class="row"><button type="button" class="pri" id="setkey">Задать ключ и адрес</button><span class="muted" style="font-size:11px">одно поле: сначала ключ, потом | и адрес, потом | и модель (если надо)</span></div>
-  <div class="row"><button type="button" class="pri" id="preset">Рекомендуемый порядок (РФ)</button><span class="muted" style="font-size:11px">впишет порядок, «Применить» сохранит</span></div>
+  <div class="row"><button type="button" class="pri" id="preset">Рекомендуемый порядок — РФ</button><span class="muted" style="font-size:12px">впишет порядок; «Применить» сохранит</span></div>
+  <div class="row stack"><div style="flex:1 1 150px">Профиль проекта</div><div style="flex:2 1 220px"><input id="pname" placeholder="имя проекта (lat, -, _)"></div><div style="flex:0 0 auto"><button type="button" id="psave">Сохранить профиль</button></div><div style="flex:1 1 180px"><select id="psel"></select></div><div style="flex:0 0 auto"><button type="button" id="puse">Загрузить</button></div></div>
+  <div class="row"><span class="muted" style="font-size:11.5px" id="pstat">Профили хранят свою очередь и ключи отдельно от активной конфигурации.</span></div>
   <div class="row"><label style="font-size:12px"><input type="checkbox" id="flg-llm7" style="width:auto"> LLM7 (анонимный fallback)</label><label style="font-size:12px;margin-left:8px"><input type="checkbox" id="flg-kilo" style="width:auto"> Kilo (анонимный fallback)</label></div>
   <div id="pal"></div>
   <label style="margin-top:8px;font-size:12.5px">Поле очереди (id через запятую):<br><input id="cur" value="${htmlEscape(cur)}"></label>
@@ -304,6 +335,7 @@ const lnk = document.querySelector('a[href="/config.json"]'); if(lnk) lnk.href +
 window.__providers = ${JSON.stringify(snap.providers)};
 window.__chain = ${JSON.stringify(snap.chain)};
 window.__flags = ${JSON.stringify(snap.flags)};
+window.__profiles = ${JSON.stringify({names: snap.profiles, active: snap.activeProfile})};
 const cur = document.getElementById('cur');
 const list = document.getElementById('list');
 const pal = document.getElementById('pal');
@@ -331,6 +363,28 @@ function flagsToJSON(){ return {llm7:document.getElementById('flg-llm7').checked
 async function toggleFlag(id, on){ const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:on?'1':'0'}})}); if(r.ok) await refresh(); else document.getElementById('ok').textContent = 'Ошибка '+r.status; }
 document.getElementById('flg-llm7').onchange = e => toggleFlag('llm7', e.target.checked);
 document.getElementById('flg-kilo').onchange = e => toggleFlag('kilo', e.target.checked);
+function psync(){
+  const p = window.__profiles||{names:[],active:null};
+  const sel = document.getElementById('psel');
+  if (sel){ sel.innerHTML = ['<option value="">— профиль —</option>'].concat((p.names||[]).map(n=>'<option value="'+esc(n)+'">'+esc(n)+(n===p.active?' (активный)':'')+'</option>')).join(''); sel.value = p.active||''; }
+  document.getElementById('pstat').textContent = p.active ? ('Активный профиль: '+p.active) : 'Ни один профиль не загружен — правка идёт в рабочую конфигурацию.';
+}
+document.getElementById('psave').onclick = async ()=>{
+  const n = document.getElementById('pname').value.trim();
+  const ok = document.getElementById('ok');
+  if(!n){ ok.textContent='Дай имя профилю.'; return; }
+  const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({profile:n})});
+  ok.textContent = r.ok ? ('Профиль сохранён: '+n) : ('Ошибка '+r.status);
+  if(r.ok){ document.getElementById('pname').value=''; window.__profiles = (await (await fetch('/config.json'+q)).json()).profiles||window.__profiles; psync(); }
+};
+document.getElementById('puse').onclick = async ()=>{
+  const n = document.getElementById('psel').value;
+  const ok = document.getElementById('ok');
+  if(!n){ ok.textContent='Выбери профиль.'; return; }
+  const r = await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({use:n})});
+  ok.textContent = r.ok ? ('Загружен профиль: '+n) : ('Ошибка '+r.status);
+  if(r.ok) await refresh();
+};
 function syncFlags(){ const f = window.__flags||{}; document.getElementById('flg-llm7').checked = f.llm7===true||f.llm7==='1'; document.getElementById('flg-kilo').checked = f.kilo===true||f.kilo==='1'; }
 async function send(v){
   const ids = v.split(/[,\s]+/).filter(Boolean).join(',');
@@ -348,9 +402,11 @@ async function refresh(){
   if(j.chain){ const c = document.getElementById('chain'); if(c) c.innerHTML = (j.chain).map(t=>'<div class="li"><span class="idx">•</span><span class="nm"><b>'+esc(t.name)+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'с ключом':'без ключа (анонимно/пропуск)')+'</span></div>').join(''); }
   if(j.flags) window.__flags = j.flags;
   syncFlags();
+  if (j.profiles) window.__profiles = j.profiles;
+  psync();
   renderList();
 }
-document.addEventListener('DOMContentLoaded', () => { syncFlags(); renderList(); });
+document.addEventListener('DOMContentLoaded', () => { syncFlags(); psync(); renderList(); });
 </script></body></html>`;
 }
 
@@ -385,13 +441,46 @@ export function createGateway(env, request = fetch) {
         if (req.method === 'POST') {
           let body = '';
           for await (const c of req){ body += c.toString(); if (body.length>8192) break; }
+          let j = null;
+          try { j = JSON.parse(body); } catch { j = {}; }
+          if (j && typeof j === 'object'){
+            if ('profile' in j){
+              const name = sanitizeProfileName(String(j.profile));
+              if (!name) return fail(res,400,'Имя профиля: латиница/цифры/-/_ до 48 символов.');
+              profiles[name] = {order:currentOrder().slice(), set:Object.assign({},appliedSet)};
+              activeProfile = name; saveOrderFile(); saveProfilesFile();
+              res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+              return res.end(JSON.stringify({ok:true,saved:name,order:currentOrder().slice()}));
+            }
+            if ('use' in j){
+              const name = sanitizeProfileName(String(j.use));
+              if (!name) return fail(res,404,'Профиль не найден: '+String(j.use));
+              let entry = null;
+              try { const pf = JSON.parse(readFileSync(profilesFile(),'utf8')); if (pf && pf.profiles && pf.profiles[name]) entry = pf.profiles[name]; } catch {}
+              if (!entry && profiles[name]) entry = profiles[name];
+              if (!entry) return fail(res,404,'Профиль не найден: '+name);
+              const out2 = [], seen2 = new Set();
+              if (Array.isArray(entry.order)) for (const raw of entry.order){ const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !seen2.has(id)){ seen2.add(id); out2.push(id); } }
+              for (const id of baseOrder){ if (!seen2.has(id)){ seen2.add(id); out2.push(id); } }
+              if (out2.length) { writeOrderFile(out2); }
+              // re-read in-memory order from disk so currentOrder()/snapshot use the same truth
+              try { const mf = JSON.parse(readFileSync(orderFile(),'utf8')); if (Array.isArray(mf.order)&&mf.order.length){ baseOrder.length=0; baseOrder.push(...mf.order); } } catch {}
+              if (entry.set && typeof entry.set === 'object') for (const [id,v] of Object.entries(entry.set)) applySlotValue(env, String(id), v);
+              activeProfile = name;
+              saveProfilesFile();
+              if (activeProfile && profiles[activeProfile]) { profiles[activeProfile] = {order: out2.slice(), set: Object.assign({}, appliedSet)}; }
+              res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+              return res.end(JSON.stringify({ok:true,use:name,order:currentOrder().slice()}));
+            }
+          }
           let ord = null, set = null;
-          try { const j = JSON.parse(body); ord = j.order; set = j.set; } catch { const u = new URLSearchParams(body); ord = u.get('order'); }
-          if (ord != null) chainOrder.length = 0, chainOrder.push(...applyOrder(String(ord).split(/[,\s]+/)));
+          if (j && typeof j === 'object'){ ord = j.order; set = j.set; } else { const u = new URLSearchParams(body); ord = u.get('order'); }
+          const nov = []; const nseen = new Set(); if (ord != null) for (const raw of String(ord).split(/[,\s]+/)) { const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !nseen.has(id)){ nseen.add(id); nov.push(id); } } for (const id of baseOrder){ if(!nseen.has(id)){ nseen.add(id); nov.push(id); } } if (nov.length) { writeOrderFile(nov); if (activeProfile && profiles[activeProfile]) { profiles[activeProfile] = {order: nov.slice(), set: Object.assign({}, appliedSet)}; saveProfilesFile(); } }
           if (set && typeof set === 'object') for (const [id,v] of Object.entries(set)) applySlotValue(env, String(id), v);
+          if (activeProfile && profiles[activeProfile]){ profiles[activeProfile] = {order:currentOrder().slice(), set:Object.assign({},appliedSet)}; saveProfilesFile(); }
           saveOrderFile();
           res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-          return res.end(JSON.stringify({ok:true,order:chainOrder.slice(),chain:snapshotOf(env).chain,persisted:saveOrderFile(),note:'Single order for all tiers; key|url[|model] per provider accepted via set.{id}.'}));
+          return res.end(JSON.stringify({ok:true,order:currentOrder().slice(),chain:snapshotOf(env).chain,persisted:saveOrderFile(),activeProfile:activeProfile,note:'order is single for all tiers; set.{id}=key|url[|model] or \'-/!\' to clear; profile: name saves, use: name loads.'}));
         }
         return fail(res,405,'Метод не поддерживается.');
       }
