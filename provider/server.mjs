@@ -98,7 +98,7 @@ const modelEnv = id => ({ groq:'GROQ_MODEL', surplus:'SURPLUS_MODEL', any:'ANYMO
   gigachat:'GIGACHAT_MODEL', cloudru:'CLOUDRU_MODEL', deepseek:'DEEPSEEK_MODEL', openrouter:'OPENROUTER_MODEL',
   opencode:'OPENCODE_MODEL', zai:'ZAI_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL' })[id] || '';
 const enableEnv = id => ({ llm7:'ENABLE_LLM7', kilo:'ENABLE_KILO' })[id] || '';
-const providerHint = id => ({ groq:'ключ; free-tier 10 req/мин (gpt-oss-120b)', surplus:'ключ', any:'ключ; есть free-модели и роутер', gemini:'ключ; щедрый free-tier', gigachat:'ключ; работает из РФ (Sber Studio, freemium)', cloudru:'ключ; бесплатная GigaChat 700Б, работает из РФ (cloud.ru)', deepseek:'ключ; prepaid, free-уровня нет — низк. приоритет', openrouter:'ключ; :free варианты без кредитов', zai:'ключ/часто без карты; работает из РФ, GLM-Flash', opencode:'ключ (анонимный header-обход мёртв — 400)', llm7:'без ключа (keyless free-tier)', kilo:'без ключа/flag, free-tier' })[id] || '';
+const providerHint = id => ({ groq:'key; free-tier 10 rpm (gpt-oss-120b)', surplus:'key', any:'key; free models + router', gemini:'key; generous free-tier', gigachat:'key; works from RF (Sber Studio, freemium)', cloudru:'key; free GigaChat 700B tier, works from RF (cloud.ru)', deepseek:'key; prepaid, no free tier - low priority', openrouter:'key; :free variants, no credits needed', zai:'key / often no card; works from RF, GLM-Flash', opencode:'key (anon header bypass is dead - 400)', llm7:'no key (keyless free-tier)', kilo:'no key / flag, free-tier' })[id] || '';
 
 function applySlotValue(env, id, value){
   if (!id || !PROVIDER_IDS.includes(id)) return false;
@@ -467,12 +467,12 @@ export function createGateway(env, request = fetch) {
       const url = new URL(req.url,'http://x');
       if (req.method === 'GET' && req.url === '/health') return json(res,200,{ok:true});
       if (url.pathname === '/config.json') {
-        if (!tokenOk(req,clients)) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
+        if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
         return json(res,200,snapshotOf(env));
       }
       if (url.pathname === '/config') {
-        if (!tokenOk(req,clients)) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
-        if (req.method === 'GET') { res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(configHtml(env,false)); }
+        if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
+        if (req.method === 'GET') { try{ let html = readFileSync(import.meta.dirname + '/config.html','utf8'); const sn = snapshotOf(env); html = html.replace('__PROV__', JSON.stringify(sn.providers)).replace('__CHAIN__', JSON.stringify(sn.chain)).replace('__FLAGS__', JSON.stringify(sn.flags)).replace('__PROF__', JSON.stringify({names: sn.profiles, active: sn.activeProfile})).replace('__ORDER__', JSON.stringify(sn.order)); res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(html); }catch(e){ console.error('[ui]', e.message); res.writeHead(500,{'content-type':'text/plain'}); return res.end('ui load error'); } }
         if (req.method === 'POST') {
           let body = '';
           for await (const c of req){ body += c.toString(); if (body.length>8192) break; }
@@ -481,7 +481,7 @@ export function createGateway(env, request = fetch) {
           if (j && typeof j === 'object'){
             if ('profile' in j){
               const name = sanitizeProfileName(String(j.profile));
-              if (!name) return fail(res,400,'РРјСЏ РїСЂРѕС„РёР»СЏ: Р»Р°С‚РёРЅРёС†Р°/С†РёС„СЂС‹/-/_ РґРѕ 48 СЃРёРјРІРѕР»РѕРІ.');
+              if (!name) return fail(res,400,'Check mode and messages.');
               profiles[name] = {order:currentOrder().slice(), set:Object.assign({},appliedSet)};
               activeProfile = name; saveOrderFile(); saveProfilesFile();
               res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
@@ -517,18 +517,18 @@ export function createGateway(env, request = fetch) {
           res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
           return res.end(JSON.stringify({ok:true,order:currentOrder().slice(),chain:snapshotOf(env).chain,persisted:saveOrderFile(),activeProfile:activeProfile,note:'order is single for all tiers; set.{id}=key|url[|model] or \'-/!\' to clear; profile: name saves, use: name loads.'}));
         }
-        return fail(res,405,'РњРµС‚РѕРґ РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚СЃСЏ.');
+        return fail(res,405,'Method not supported.');
       }
       let client = clients.get(req.headers.authorization);
       const openMode = clients.size === 0;
       if (!client && openMode) client = { start: Date.now(), count: 0 };
-      if (!client) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
+      if (!client) return fail(res,401,'Wrong Agent7XP token.');
       if (req.method === 'GET' && req.url === '/v1/models')
         return json(res,200,{object:'list',data:['agent-fast','agent-normal','agent-deep'].map(id=>({id,object:'model'}))});
       if (req.method !== 'POST' || req.url !== '/v1/chat/completions')
-        return fail(res,404,'РќРµРёР·РІРµСЃС‚РЅС‹Р№ Р°РґСЂРµСЃ.');
+        return fail(res,404,'Unknown address.');
       if (Date.now()-client.start >= 60000) Object.assign(client,{start:Date.now(),count:0});
-      if (++client.count > rpm || active >= 12) return fail(res,429,'Р›РёРјРёС‚ Р·Р°РїСЂРѕСЃРѕРІ. РџРѕРІС‚РѕСЂРёС‚Рµ С‡РµСЂРµР· РјРёРЅСѓС‚Сѓ.');
+      if (++client.count > rpm || active >= 12) return fail(res,429,'Rate limit - retry in a minute.');
       active++;
       const abort = new AbortController();
       res.on('close',()=>abort.abort());
@@ -537,7 +537,7 @@ export function createGateway(env, request = fetch) {
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
-          if (size > 256*1024) return fail(res,413,'РЎР»РёС€РєРѕРј Р±РѕР»СЊС€РѕР№ РєРѕРЅС‚РµРєСЃС‚. РќР°С‡РЅРёС‚Рµ РЅРѕРІС‹Р№ С‡Р°С‚.');
+          if (size > 256*1024) return fail(res,413,'Context too large - start a new chat.');
           chunks.push(chunk);
         }
         const body = JSON.parse(Buffer.concat(chunks).toString());
@@ -545,7 +545,7 @@ export function createGateway(env, request = fetch) {
         if (!plan || !Array.isArray(body.messages) || !body.messages.length ||
             body.messages.length > 128 || !body.messages.every(m=>m &&
               ['system','user','assistant'].includes(m.role) && typeof m.content === 'string'))
-          return fail(res,400,'РџСЂРѕРІРµСЂСЊС‚Рµ СЂРµР¶РёРј Рё СЃРѕРѕР±С‰РµРЅРёСЏ.');
+          return fail(res,400,'Check mode and messages.');
         const stream = body.stream === true;
         const messages = body.messages.map(({role,content})=>({role,content}));
         const max_tokens = Number.isInteger(body.max_tokens) && body.max_tokens > 0
@@ -592,14 +592,14 @@ export function createGateway(env, request = fetch) {
             console.warn(target.name,'connection or response failed');
           }
         }
-        return fail(res,502,'РќРё РѕРґРёРЅ РїСЂРѕРІР°Р№РґРµСЂ РЅРµ РѕС‚РІРµС‚РёР».');
+        return fail(res,502,'No provider answered.');
       } catch {
-        if (!res.headersSent) fail(res,400,'РћС€РёР±РєР° Р·Р°РїСЂРѕСЃР°.');
+        if (!res.headersSent) fail(res,400,'Check mode and messages.');
         else res.destroy();
       } finally { active--; }
     } catch (err) {
       try { console.error('GWERR', err && err.stack || err); } catch {}
-      if (!res.headersSent) fail(res,500,'Р’РЅСѓС‚СЂРµРЅРЅСЏСЏ РѕС€РёР±РєР°.');
+      if (!res.headersSent) fail(res,500,'Internal error.');
       else res.destroy();
     }
   });
