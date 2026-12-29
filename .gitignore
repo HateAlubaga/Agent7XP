@@ -33,3 +33,5 @@ burst*.js
 *.chain-profiles.json
 dbg*.txt
 prof*.js
+cloudru_*.js
+*.key.json
