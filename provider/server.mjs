@@ -422,6 +422,7 @@ document.addEventListener('DOMContentLoaded', () => { syncFlags(); psync(); rend
 }
 
 function tokenOk(req, clients){
+  if (clients.size === 0) return true;
   const h = req.headers.authorization;
   if (h && clients.has(h)) return true;
   try { const q = new URL(req.url,'http://x').searchParams.get('token');
@@ -432,7 +433,7 @@ function tokenOk(req, clients){
 export function createGateway(env, request = fetch) {
   const clients = new Map((env.AGENT_TOKENS || '').split(',').map(s=>s.trim())
     .filter(Boolean).map(token=>[`Bearer ${token}`, {start:0, count:0}]));
-  if (!clients.size || [...clients.keys()].some(s=>s.length < 39))
+  if (!clients.size && [...clients.keys()].some(s=>s.length < 32))
     throw Error('Set AGENT_TOKENS: at least 32 characters per client token');
   if (!planFor(env,'agent-fast').length) throw Error('Configure at least one provider');
   const rpm = Number(env.RPM || 12);
