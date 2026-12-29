@@ -496,7 +496,9 @@ export function createGateway(env, request = fetch) {
         }
         return fail(res,405,'РњРµС‚РѕРґ РЅРµ РїРѕРґРґРµСЂР¶РёРІР°РµС‚СЃСЏ.');
       }
-      const client = clients.get(req.headers.authorization);
+      let client = clients.get(req.headers.authorization);
+      const openMode = clients.size === 0;
+      if (!client && openMode) client = { start: Date.now(), count: 0 };
       if (!client) return fail(res,401,'РќРµРІРµСЂРЅС‹Р№ С‚РѕРєРµРЅ Agent7XP.');
       if (req.method === 'GET' && req.url === '/v1/models')
         return json(res,200,{object:'list',data:['agent-fast','agent-normal','agent-deep'].map(id=>({id,object:'model'}))});
