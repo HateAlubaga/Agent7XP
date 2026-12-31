@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
@@ -271,20 +271,28 @@ function snapshotOf(env){
 
 function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
 
+let RESOLVED_UI = null;
+function walkUiNear(root, depth){ if (!root || typeof readdirSync !== 'function') return null;
+  try { const ents = readdirSync(root, {withFileTypes:true}); for (const e of ents){ const p = root + '/' + e.name; if (e.name === 'config.html' && !e.isDirectory()) return p; } for (const e of ents){ if (e.isDirectory() && depth > 0){ const p = root + '/' + e.name; const hit = walkUiNear(p, depth-1); if (hit) return hit; } } } catch {}
+  return null;
+}
 function resolveUiPath(){
+  if (RESOLVED_UI) return RESOLVED_UI;
   const tried = [];
   const d = (typeof import.meta.dirname === 'string') ? import.meta.dirname : '';
   const c = process.cwd();
   const scriptDir = (typeof import.meta.url === 'string') ? (new URL('.', import.meta.url).pathname.replace(/\/$/, '')) : '';
   const cands = [d + '/config.html', c + '/config.html', d + '/provider/config.html', c + '/provider/config.html', scriptDir + '/config.html', scriptDir + '/provider/config.html'];
   for (const p of cands){ if (p && existsSync(p)) { console.error('[ui] config.html found at', p); return p; } tried.push(p + ':no'); }
-  console.error('[ui] config.html NOT FOUND; tried', tried.join(' '));
+  const walks = [d, c, d + '/provider', c + '/provider'].filter(Boolean);
+  for (const root of walks){ const hit = walkUiNear(root, 2); if (hit) { RESOLVED_UI = hit; console.error('[ui] config.html found at', hit + ' (walk)'); return hit; } }
+  console.error('[ui] config.html NOT FOUND; tried', tried.join(' '), '| walked near:', [d,c].join(','));
   return null;
 }
 function readUiHtml(){
   const p = resolveUiPath();
   if (!p) return null;
-  try { return readFileSync(p, 'utf8'); } catch(e){ console.error('[ui] read fail', p, e.message); return null; }
+  try { return readFileSync(p, 'utf8'); } catch(e){ RESOLVED_UI = null; const p2 = resolveUiPath(); if (p2) { try { return readFileSync(p2,'utf8'); } catch(e2){ console.error('[ui] read fail2', p2, e2.message); return null; } } console.error('[ui] read fail', p, e.message); return null; }
 }
 function fallbackHtml(){ return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Agent7XP - provider setup</title>
 <style>body{background:#f4f1e8;color:#17212b;font-family:Segoe UI,Arial,sans-serif;font-size:15px;line-height:1.5;margin:0;padding:16px}
