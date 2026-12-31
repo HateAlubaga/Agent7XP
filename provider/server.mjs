@@ -294,35 +294,161 @@ function readUiHtml(){
   if (!p) return null;
   try { return readFileSync(p, 'utf8'); } catch(e){ RESOLVED_UI = null; const p2 = resolveUiPath(); if (p2) { try { return readFileSync(p2,'utf8'); } catch(e2){ console.error('[ui] read fail2', p2, e2.message); return null; } } console.error('[ui] read fail', p, e.message); return null; }
 }
-function fallbackHtml(){ return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Agent7XP - provider setup</title>
-<style>body{background:#f4f1e8;color:#17212b;font-family:Segoe UI,Arial,sans-serif;font-size:15px;line-height:1.5;margin:0;padding:16px}
-.cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}@media(max-width:1100px){.cols{grid-template-columns:1fr 1fr}}@media(max-width:720px){.cols{grid-template-columns:1fr}}
-.card{background:#fff;border:1px solid #e0d9cc;border-radius:12px;padding:14px}.muted{color:#5f6d7b;font-size:12.5px}
-.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}button{background:#eef3ee;border:1px solid #d6cfc0;border-radius:8px;padding:7px 10px;cursor:pointer}
-button.primary{background:#1f6b4a;color:#fff}input{background:#fff;border:1px solid #d6cfc0;border-radius:8px;padding:7px 9px;min-width:160px}
-.li{display:flex;gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid #efe9dc}.idx{color:#8a939e;min-width:16px}
-.on{background:#e6f3ea;color:#1f6b4a;border-radius:8px;padding:2px 8px;font-size:12px}.off{background:#f9e8e5;color:#a3332a;border-radius:8px;padding:2px 8px;font-size:12px}
-</style></head><body><div class="eyebrow" style="font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:#c03716">Agent7XP</div>
-<h1>Provider setup</h1><p class="muted">One queue for every mode. Keys on the left, queue in the middle, what really runs on the right. No key/flag = route is skipped and does not burn a try.</p>
-<div class="cols"><div class="card"><h2>1. This agent</h2>
-<div class="row"><button data-preset="fast">Fast</button><button data-preset="rufree">RU-free</button><button data-preset="paid">Paid</button><button data-preset="all">All</button></div>
-<div class="row"><input id="pname" placeholder="agent name (lat, -, _)"><button id="psave">Save agent</button><button id="puse">Load</button></div>
-<div class="muted" id="pbox"></div></div>
-<div class="card"><h2>2. Queue</h2><div class="row"><input id="order" placeholder="groq,groq,surplus,any,gemini,gigachat,cloudru,llm7,kilo"><button id="apply" class="primary">Apply</button></div>
-<div class="muted">Saved agent = its keys + its own order. Preset buttons fill the queue for that agent.</div></div>
-<div class="card"><h2>3. Live view</h2><div id="chain"></div>
-<div class="row"><label><input type="checkbox" id="flg-llm7"> LLM7 free tier</label><label style="margin-left:10px"><input type="checkbox" id="flg-kilo"> Kilo free tier</label></div>
-<div id="ok" class="muted"></div></div></div>
+const EMBEDDED_UI = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Agent7XP - provider setup (3 panes)</title>
+<style>
+:root{--ink:#17212b;--paper:#f4f1e8;--card:#ffffff;--line:#e0d9cc;--line2:#d6cfc0;--muted:#5f6d7b;--active:#1f6b4a;--active-bg:#e6f3ea;--skip:#a3332a;--skip-bg:#f9e8e5;--accent:#c03716;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--ink);font-family:"Segoe UI","Helvetica Neue",Arial,sans-serif;font-size:clamp(14px,1.05vw,16px);line-height:1.5;margin:0;padding:clamp(12px,2vw,26px);-webkit-font-smoothing:antialiased}
+.eyebrow{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);margin-bottom:8px}
+h1{font-size:clamp(22px,2.9vw,34px);line-height:1.14;letter-spacing:-.025em;margin:0 0 8px;max-width:64ch;text-wrap:balance}
+.lede{max-width:68ch;color:var(--muted);font-size:clamp(13.5px,1.1vw,15px);margin:0 0 18px}
+.muted{color:var(--muted);font-size:12.5px}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start;margin-top:4px}
+@media(max-width:1180px){.cols{grid-template-columns:1fr 1fr}}
+@media(max-width:760px){.cols{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:clamp(12px,1.5vw,18px)}
+.card h2{font-size:13px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.row.center{align-items:center}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+label{font-size:12px;color:var(--muted)}
+select,input,button{font:inherit}
+select,input{padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);width:100%}
+button{padding:7px 12px;border:0;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer;transition:transform .06s ease;font-weight:600;white-space:nowrap}
+button:active{transform:scale(.97)}
+button.ghost{background:var(--line2);color:var(--ink)}
+button.ink{background:var(--ink)}
+.envs{font-size:11px;color:var(--muted);margin:3px 0 4px}
+code{font-family:var(--mono);font-size:10.5px;background:var(--line2);padding:1px 5px;border-radius:5px}
+.grp{margin:8px 0}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:12px;cursor:pointer;margin:2px}
+.chip b{font-size:11px;color:var(--accent)}
+.agent{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border:1px solid var(--active);border-radius:999px;background:var(--active-bg);font-size:12px;cursor:pointer;margin:2px;color:var(--active);font-weight:600}
+.agent b{font-size:11px}
+#pal{display:grid;gap:6px;margin-top:8px}
+.slot{display:flex;align-items:center;gap:7px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px}
+.slot .nm{flex:1 1 auto;min-width:0}
+.slot .nm b{font-size:13px}
+.slot .nm small{color:var(--muted);font-size:11px}
+.slot .hint{flex:1 1 auto;min-width:140px;color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.slot .env{flex:0 0 auto;min-width:96px}
+.slot button{flex:0 0 auto;padding:3px 8px;font-size:11.5px;border-radius:7px}
+.slot.off{opacity:.5}
+#order{font-family:var(--mono);font-size:12.5px;letter-spacing:.02em;padding:8px 10px;width:100%;min-height:42px}
+#chain{display:grid;gap:6px;margin-top:8px;border:1px dashed var(--line2);border-radius:10px;padding:10px}
+.li{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;background:var(--card);font-size:13px}
+.li .idx{flex:0 0 auto;color:var(--muted);font-family:var(--mono);font-variant-numeric:tabular-nums}
+.li .nm{flex:1 1 auto}
+.li .st{flex:0 0 auto;font-size:11.5px;color:var(--muted)}
+.badge{display:inline-block;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;margin-left:6px}
+.badge.on{background:var(--active-bg);color:var(--active);border:1px solid var(--active)}
+.badge.off{background:var(--skip-bg);color:var(--skip);border:1px solid var(--skip)}
+#ok{margin-top:8px;font-size:12.5px;color:var(--muted)}
+.hintrow{font-size:11.5px;color:var(--muted);margin:4px 0 2px}
+#qlist{margin-top:10px}
+</style></head><body>
+<div class="eyebrow">Provider gateway - one queue, three views</div>
+<h1>Agent7XP: keys, queue, live view</h1>
+<p class="lede">"Fast / Normal / Deep" are one chain. An <b>agent</b> is just a saved profile: its own keys and its own queue - one click and that agent is the working config. <b>Pane 1</b> makes/loads agents and keys. <b>Pane 2</b> is the exact order that will be tried. <b>Pane 3</b> is the live truth after key/flag gating. No key / no flag = route skipped, attempt not wasted. Page remembers your setup (localStorage), live view refreshes every 10 s.</p>
+<div class="cols">
+<div class="card">
+<h2>1 - Agents (profiles) and keys</h2>
+<div class="grp">
+<span class="muted" style="margin-right:auto">one-click agents:</span>
+<button class="agent" data-agent="fast"><b>fast</b> Groq+Gemini+Cloud.ru</button>
+<button class="agent" data-agent="free"><b>ru-free</b> Cloud.ru+GigaChat+LLM7+Kilo</button>
+<button class="agent" data-agent="deep"><b>deep</b> Gemini+AnyModel+OpenRouter first</button>
+</div>
+<div class="grp">
+<div class="chip" data-preset="fast"><b>Fast</b> groq+gemini+cloudru</div>
+<div class="chip" data-preset="free"><b>RU-free</b> cloudru+gigachat+llm7+kilo</div>
+<div class="chip" data-preset="paid"><b>Paid</b> gemini+anymodel+openrouter+surplus</div>
+<div class="chip" data-preset="all"><b>All</b> recommended default order</div>
+</div>
+<div class="row center"><span class="muted" style="margin-right:auto">agent profile</span><span class="muted" id="pstat">no profile loaded</span></div>
+<div class="row"><input id="pname" placeholder="new agent name (agent-1)"><button id="psave">save as agent</button><button id="puse" class="ghost">load agent</button></div>
+<div class="row"><select id="psel" style="max-width:240px"></select><span class="muted" id="pcount"></span></div>
+<div class="grp">
+<div class="row"><select id="pid"></select><input id="slot" placeholder="key|url[|model]  -  '-' clears the slot"></div>
+<div class="row"><button id="addall">add all active providers</button><button id="clearq" class="ghost">clear queue</button></div>
+</div>
+<div class="grp">
+<label><input type="checkbox" id="flg-llm7" style="width:auto"> enable LLM7 anonymous fallback</label>
+<label style="margin-left:10px"><input type="checkbox" id="flg-kilo" style="width:auto"> enable Kilo anonymous fallback</label>
+</div>
+<p class="hintrow">A slot without a key or flag is simply skipped - it never burns an attempt. Keys are stored per agent (profile); the order is the agent's own queue.</p>
+<div id="pal"></div>
+</div>
+<div class="card">
+<h2>2 - Queue (tried in this order)</h2>
+<div class="row"><input id="order" placeholder="groq,cloudru,llm7 ..."></div>
+<div class="row center">
+<button id="apply">apply queue</button>
+<button id="preset" class="ink">fill recommended</button>
+<button id="copylive" class="ghost">copy from live</button>
+<span class="muted" id="applied" style="margin-left:auto"></span>
+</div>
+<div class="row grid2"><button id="topgemini" class="ghost">gemini first</button><button id="topcloudru" class="ghost">cloud.ru first</button><button id="topgroq" class="ghost">groq first</button></div>
+<div class="grp"><div class="hintrow">Type ids separated by commas, or use the agent chips / buttons. Unknown ids are dropped; missing base ids are appended on apply.</div></div>
+<div id="qlist"></div>
+</div>
+<div class="card">
+<h2>3 - Watch (live effective chain)</h2>
+<div class="row center" style="gap:14px"><span class="muted" id="pollstat">auto-refresh on (10 s)</span><button id="toggpoll" class="ghost">pause</button></div>
+<div class="hintrow">What actually goes out on the next request, after key/flag gating. "has key" = route used; "skip" = no key/flag.</div>
+<div id="chain"></div>
+<div id="ok"></div>
+</div>
+</div>
 <script>
-const q='';let order=[];try{const m=__store.load();order=(m&&m.order)||JSON.parse('__ORDER__')}catch(order=[]);const __store={load(){try{return JSON.parse(localStorage.getItem('a7xp_fb')||'{}')}catch{return{}}},save(d){try{localStorage.setItem('a7xp_fb',JSON.stringify(d))}catch{}}};const presets={fast:['groq','gemini','cloudru'],rufree:['cloudru','gigachat','llm7','kilo'],paid:['gemini','any','openrouter','surplus'],all:['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo']};
-const postJson=async b=>{try{return (await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)})).ok}catch{return false}};
-const refresh=async()=>{try{const j=await(await fetch('/config.json'+q)).json();if(Array.isArray(j.chain)){const c=document.getElementById('chain');if(c)c.innerHTML=j.chain.map(t=>'<div class="li"><span class="idx">'+(j.chain.indexOf(t)+1)+'.</span><span style="font-weight:600">'+esc(t.name)+'</span> <small class="muted">'+(t.model||'')+'</small><span class="'+ (t.hasKey?'on':'off')+'">'+ (t.hasKey?'has key':'no key')+'</span></div>').join('');} if(j.flags){document.getElementById('flg-llm7').checked=j.flags.llm7==='1'||j.flags.llm7===true;document.getElementById('flg-kilo').checked=j.flags.kilo==='1'||j.flags.kilo===true;} if(Array.isArray(j.order))order=j.order;const io=document.getElementById('order');if(io&&document.activeElement!==io)io.value=order.join(', ');}catch{} };
-const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-document.addEventListener('click',async e=>{const t=e.target;const pr=t.dataset.preset;if(pr){await postJson({order:(presets[pr]||[]).join(',')});await refresh();} if(t.id==='apply'){const v=document.getElementById('order').value;if(v&&v.trim()){await postJson({order:v});await refresh();document.getElementById('ok').textContent='Applied: '+v;}} if(t.id==='psave'){const n=document.getElementById('pname').value.trim();if(!n){document.getElementById('ok').textContent='Give the agent a name.';return;}const ok=await postJson({profile:n});document.getElementById('ok').textContent=ok?'Saved agent: '+n:'Error saving';if(ok)await refresh();} if(t.id==='puse'){const n=document.getElementById('pname').value.trim();const ok=await postJson({use:n});document.getElementById('ok').textContent=ok?'Loaded agent: '+n:'Error loading';await refresh();}});
-const qf=document.getElementById('flg-llm7');if(qf)qf.onchange=async()=>{await postJson({set:{llm7:qf.checked?'1':'0'}});await refresh();};
-const qk=document.getElementById('flg-kilo');if(qk)qk.onchange=async()=>{await postJson({set:{kilo:qk.checked?'1':'0'}});await refresh();};
-const __keep=()=>{try{__store.save({order:order,flags:{llm7:document.getElementById('flg-llm7')&&document.getElementById('flg-llm7').checked,kilo:document.getElementById('flg-kilo')&&document.getElementById('flg-kilo').checked}})}catch{}};refresh();setInterval(refresh,10000);setInterval(__keep,5000);;
-</script></body></html>`; }
+const q = window.location.search || '?token=';
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+let order = __ORDER__;
+window.__providers = __PROV__;
+window.__chain = __CHAIN__;
+window.__flags = __FLAGS__;
+window.__profiles = __PROF__;
+let pollPaused = false;
+
+const store = { load(){ try{ return JSON.parse(localStorage.getItem('agent7xp_ui')||'null')||{}; }catch{} return {}; }, save(o){ try{ localStorage.setItem('agent7xp_ui', JSON.stringify(o)); }catch{} } };
+
+const PRESETS = { fast:['groq','gemini','cloudru','gigachat'], free:['cloudru','gigachat','llm7','kilo'], paid:['gemini','anymodel','openrouter','surplus'], all:['gemini','groq','cloudru','gigachat','anymodel','openrouter','surplus','deepseek','opencode','llm7','kilo'] };
+
+function renderPal(){ const pal=document.getElementById('pal'); if(!pal||!window.__providers)return; pal.innerHTML=(window.__providers||[]).map(p=>{ const st=p.active?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>'; const queued=order.includes(p.id)?' queued':''; return '<div class="slot'+queued+'" data-id="'+esc(p.id)+'"><span class="nm"><b>'+esc(p.name)+'</b> <small>'+esc(p.model||'?')+'</small> '+st+'</span><span class="hint" title="'+esc(p.hint||'')+'">'+esc(p.hint||'')+'</span><span class="env"><code>'+esc(p.env)+'</code></span><button type="button" data-add="'+esc(p.id)+'">queue</button></div>'; }).join(''); }
+function renderQlist(){ const el=document.getElementById('qlist'); if(!el)return; if(!order.length){el.innerHTML='<div class="muted">queue empty - type ids or use an agent chip.</div>';return;} el.innerHTML=order.map((id,i)=>{const p=(window.__providers||[]).find(x=>x.id===id); const nm=p?p.name:id; const mk=p&&p.active?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>'; return '<div class="li"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+esc(nm)+'</b> '+mk+'</span><span class="st"><button data-mv="up:'+i+'" class="ghost">up</button><button data-mv="dn:'+i+'" class="ghost">down</button><button data-mv="rm:'+i+'" class="ghost">x</button></span></div>'; }).join(''); }
+function pushOrder(id){ if(!order.includes(id))order.push(id); renderPal(); renderQlist(); }
+function applyOrderStr(v){ if(!v||!v.trim())return; order=(v||'order').split(/[,\\s]+/).filter(Boolean); }
+
+async function setAgent(name, ids){ order=ids.slice(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); const ok=document.getElementById('ok'); const post=async body=>{ const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); return r.ok; }; const a=await post({profile:name}); const b=await post({use:name}); ok.textContent=(a&&b)?('Agent ready: '+name+' - keys restored, queue is this agent order'):'Error making/loading agent'; if(a&&b){ try{ const j=await(await fetch('/config.json'+q)).json(); window.__profiles=j.profiles||window.__profiles; psync(); store.save({order, flags:flagsToJSON()}); }catch{} } renderPal(); renderQlist(); }
+
+document.addEventListener('click', e => {
+  const add=e.target.closest('button[data-add]'); if(add){ pushOrder(add.dataset.add); const c=document.getElementById('order'); if(c)c.value=order.join(', '); }
+  const ag=e.target.closest('button[data-agent]'); if(ag){ setAgent(ag.dataset.agent, PRESETS[ag.dataset.agent]||[]); }
+  const mv=e.target.closest('button[data-mv]'); if(mv){ const [act,i]=mv.dataset.mv.split(':'); const n=+i; if(act==='up'&&n>0){ const t=order[n]; order[n]=order[n-1]; order[n-1]=t; } else if(act==='dn'&&n<order.length-1){ const t=order[n]; order[n]=order[n+1]; order[n+1]=t; } else if(act==='rm'){ order.splice(n,1); } const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderQlist(); }
+});
+document.getElementById('apply').onclick=async()=>{ const v=document.getElementById('order').value; if(!v||!v.trim())return; applyOrderStr(v); const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:v})}); const ok=document.getElementById('ok'); ok.textContent=r.ok?('Applied: '+v):('Error '+r.status); if(r.ok){ store.save({order, flags:flagsToJSON()}); await refresh(); } renderQlist(); };
+document.getElementById('preset').onclick=()=>{ order=PRESETS.all.slice(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderPal(); renderQlist(); };
+['topgemini','topgroq','topcloudru'].forEach(id=>{ const el=document.getElementById(id); if(el) el.onclick=()=>{ const top=id.replace('top',''); order=[top].concat(order.filter(x=>x!==top)); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderQlist(); }; });
+document.getElementById('copylive').onclick=async()=>{ let j={}; try{j=await(await fetch('/config.json'+q)).json();}catch{} if(Array.isArray(j.chain)&&j.chain.length){ const ids=(j.chain||[]).map(t=>{ const p=(window.__providers||[]).find(x=>x.name===t.name); return (p&&t.hasKey)?p.id:''; }).filter(Boolean); order=ids; const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderQlist(); } };
+document.getElementById('addall').onclick=()=>{ (window.__providers||[]).forEach(p=>{ if(p.active&&!order.includes(p.id))order.push(p.id); }); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderPal(); renderQlist(); };
+document.getElementById('clearq').onclick=()=>{ order=[]; const c=document.getElementById('order'); if(c)c.value=''; renderQlist(); };
+document.getElementById('order').addEventListener('input',e=>{ applyOrderStr(e.target.value); renderQlist(); });
+[['fast',PRESETS.fast],['free',PRESETS.free],['paid',PRESETS.paid],['all',PRESETS.all]].forEach(([k,ids])=>{ const el=document.querySelector('.chip[data-preset="'+k+'"]'); if(el) el.onclick=()=>{ order=ids.slice(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderPal(); renderQlist(); }; });
+async function flagsToJSON(){ return {llm7:document.getElementById('flg-llm7').checked?'1':'0', kilo:document.getElementById('flg-kilo').checked?'1':'0'}; }
+async function toggleFlag(id,on){ const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:on?'1':'0'}})}); if(r.ok){ store.save({order, flags:flagsToJSON()}); await refresh(); } else document.getElementById('ok').textContent='Error '+r.status; }
+document.getElementById('flg-llm7').onchange=e=>toggleFlag('llm7',e.target.checked);
+document.getElementById('flg-kilo').onchange=e=>toggleFlag('kilo',e.target.checked);
+function syncFlags(){ const f=window.__flags||{}; document.getElementById('flg-llm7').checked=f.llm7===true||f.llm7==='1'; document.getElementById('flg-kilo').checked=f.kilo===true||f.kilo==='1'; }
+function psync(){ const p=window.__profiles||{names:[],active:null}; const sel=document.getElementById('psel'); if(sel){ sel.innerHTML=['<option value="">- agent -</option>'].concat((p.names||[]).map(n=>'<option value="'+esc(n)+'">'+esc(n)+(n===p.active?' (active)':'')+'</option>')).join(''); sel.value=p.active||''; } document.getElementById('pcount').textContent=(p.names||[]).length? ((p.names||[]).length+' saved') : ''; document.getElementById('pstat').textContent=p.active?('active agent: '+p.active):'no agent loaded - edits go to the working config.'; }
+document.getElementById('psave').onclick=async()=>{ const n=document.getElementById('pname').value.trim(); const ok=document.getElementById('ok'); if(!n){ok.textContent='Give the agent a name.';return;} const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({profile:n})}); ok.textContent=r.ok?('Agent saved: '+n):('Error '+r.status); if(r.ok){ document.getElementById('pname').value=''; try{ const j=await(await fetch('/config.json'+q)).json(); window.__profiles=j.profiles||window.__profiles; }catch{} psync(); store.save({order, flags:flagsToJSON()}); } };
+document.getElementById('puse').onclick=async()=>{ const n=document.getElementById('psel').value; const ok=document.getElementById('ok'); if(!n){ok.textContent='Pick an agent first.';return;} const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({use:n})}); ok.textContent=r.ok?('Loaded agent: '+n):('Error '+r.status); if(r.ok)await refresh(); };
+async function refresh(){ let j={}; try{j=await(await fetch('/config.json'+q)).json();}catch{} if(Array.isArray(j.order))order=j.order; const c=document.getElementById('order'); if(c&&c!==document.activeElement)c.value=order.join(', '); if(j.providers)window.__providers=j.providers; if(j.chain){ const cc=document.getElementById('chain'); if(cc)cc.innerHTML=(j.chain).map(t=>'<div class="li"><span class="idx">'+(j.chain.indexOf(t)+1)+'.</span><span class="nm"><b>'+esc(t.name)+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>')+'</span></div>').join(''); }
+ if(j.flags)window.__flags=j.flags; syncFlags(); if(j.profiles)window.__profiles=j.profiles; psync(); renderPal(); renderQlist(); }
+document.getElementById('toggpoll').onclick=()=>{ pollPaused=!pollPaused; document.getElementById('pollstat').textContent=pollPaused?'paused - click to resume':'auto-refresh on (10 s)'; document.getElementById('toggpoll').textContent=pollPaused?'resume':'pause'; };
+setInterval(()=>{ if(!pollPaused)refresh(); }, 10000);
+document.addEventListener('DOMContentLoaded',()=>{ const m=store.load(); if(m&&m.order&&m.order.length)order=m.order; if(m&&m.flags){ document.getElementById('flg-llm7').checked=m.flags.llm7==='1'||m.flags.llm7===true; document.getElementById('flg-kilo').checked=m.flags.kilo==='1'||m.flags.kilo===true; } syncFlags(); psync(); renderPal(); renderQlist(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); });
+</script></body></html>`;
+function fallbackHtml(){ return EMBEDDED_UI; }
 
 function tokenOk(req, clients){
   if (clients.size === 0) return true;
