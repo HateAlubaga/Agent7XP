@@ -55,3 +55,6 @@ audit_*.js
 drop_*.js
 fix_paths.js
 
+patch_*.js
+fix_ui_en.js
+

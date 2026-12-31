@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
@@ -271,6 +271,21 @@ function snapshotOf(env){
 
 function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
 
+function resolveUiPath(){
+  const tried = [];
+  const d = (typeof import.meta.dirname === 'string') ? import.meta.dirname : '';
+  const c = process.cwd();
+  const cands = [d + '/config.html', c + '/config.html', d + '/provider/config.html', c + '/provider/config.html'];
+  for (const p of cands){ if (p && existsSync(p)) { console.error('[ui] config.html found at', p); return p; } tried.push(p + ':no'); }
+  console.error('[ui] config.html NOT FOUND; tried', tried.join(' '));
+  return null;
+}
+function readUiHtml(){
+  const p = resolveUiPath();
+  if (!p) return null;
+  try { return fsread(p); } catch(e){ console.error('[ui] read fail', p, e.message); return null; }
+}
+function fsread(p){ return readFileSync(p, 'utf8'); }
 function tokenOk(req, clients){
   if (clients.size === 0) return true;
   const h = req.headers.authorization;
@@ -300,7 +315,7 @@ export function createGateway(env, request = fetch) {
       }
       if (url.pathname === '/config') {
         if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
-        if (req.method === 'GET') { try{ let html = readFileSync(import.meta.dirname + '/config.html','utf8'); const sn = snapshotOf(env); html = html.replace('__PROV__', JSON.stringify(sn.providers)).replace('__CHAIN__', JSON.stringify(sn.chain)).replace('__FLAGS__', JSON.stringify(sn.flags)).replace('__PROF__', JSON.stringify({names: sn.profiles, active: sn.activeProfile})).replace('__ORDER__', JSON.stringify(sn.order)); res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(html); }catch(e){ console.error('[ui]', e.message); res.writeHead(500,{'content-type':'text/plain'}); return res.end('ui load error'); } }
+        if (req.method === 'GET') { try{ let html = readUiHtml(); const sn = snapshotOf(env); html = html.replace('__PROV__', JSON.stringify(sn.providers)).replace('__CHAIN__', JSON.stringify(sn.chain)).replace('__FLAGS__', JSON.stringify(sn.flags)).replace('__PROF__', JSON.stringify({names: sn.profiles, active: sn.activeProfile})).replace('__ORDER__', JSON.stringify(sn.order)); res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(html); }catch(e){ console.error('[ui]', e.message); res.writeHead(500,{'content-type':'text/plain'}); return res.end('ui load error'); } }
         if (req.method === 'POST') {
           let body = '';
           for await (const c of req){ body += c.toString(); if (body.length>8192) break; }
