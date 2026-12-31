@@ -82,3 +82,7 @@ patch_*.js
 railway_smoke.js
 loc_full.html
 
+patch_*.js
+local_agent_smoke.js
+railway_smoke.js
+

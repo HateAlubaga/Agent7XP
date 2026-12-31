@@ -52,6 +52,14 @@ ensureOrderFileHasCloudru();
 const profilesFile = () => process.env.CHAIN_PROFILES_FILE || 'chain-profiles.json';
 let profiles = {};
 let activeProfile = null;
+const BUILTIN_AGENTS = {
+  fast:   {order:['groq','gemini','cloudru','gigachat'], set:{}},
+  ru_free:{order:['cloudru','gigachat','llm7','kilo'], set:{}},
+  deep:   {order:['gemini','any','openrouter','surplus'], set:{}},
+  paid:   {order:['gemini','any','openrouter','surplus','deepseek','zai'], set:{}},
+  all:    {order:['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo'], set:{}}
+};
+seedBuiltInAgents();
 const profileNameRe = /^[A-Za-z0-9_-]{1,48}$/;
 function loadProfilesFile(env){
   try {
@@ -65,6 +73,7 @@ function loadProfilesFile(env){
   } catch {}
   return false;
 }
+function seedBuiltInAgents(){ if(Object.keys(profiles).length===0){ for(const k of Object.keys(BUILTIN_AGENTS)){ profiles[k]={order:BUILTIN_AGENTS[k].order.slice(),set:{}}; } try{ saveProfilesFile(); }catch{} } }
 function saveProfilesFile(){ try { writeFileSync(profilesFile(), JSON.stringify({profiles, active:activeProfile||null},null,2),'utf8'); return true; } catch { return false; } }
 function applyProfile(env, p, persist){
   let changed = false;
@@ -412,7 +421,7 @@ let pollPaused = false;
 
 const store = { load(){ try{ return JSON.parse(localStorage.getItem('agent7xp_ui')||'null')||{}; }catch{} return {}; }, save(o){ try{ localStorage.setItem('agent7xp_ui', JSON.stringify(o)); }catch{} } };
 
-const PRESETS = { fast:['groq','gemini','cloudru','gigachat'], free:['cloudru','gigachat','llm7','kilo'], paid:['gemini','anymodel','openrouter','surplus'], all:['gemini','groq','cloudru','gigachat','anymodel','openrouter','surplus','deepseek','opencode','llm7','kilo'] };
+const PRESETS = { fast:['groq','gemini','cloudru','gigachat'], free:['cloudru','gigachat','llm7','kilo'], deep:['gemini','any','openrouter','surplus'],paid:['gemini','any','openrouter','surplus'], all:['gemini','groq','cloudru','gigachat','anymodel','openrouter','surplus','deepseek','opencode','llm7','kilo'] };
 
 function renderPal(){ const pal=document.getElementById('pal'); if(!pal||!window.__providers)return; pal.innerHTML=(window.__providers||[]).map(p=>{ const st=p.active?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>'; const queued=order.includes(p.id)?' queued':''; return '<div class="slot'+queued+'" data-id="'+esc(p.id)+'"><span class="nm"><b>'+esc(p.name)+'</b> <small>'+esc(p.model||'?')+'</small> '+st+'</span><span class="hint" title="'+esc(p.hint||'')+'">'+esc(p.hint||'')+'</span><span class="env"><code>'+esc(p.env)+'</code></span><button type="button" data-add="'+esc(p.id)+'">queue</button></div>'; }).join(''); }
 function renderQlist(){ const el=document.getElementById('qlist'); if(!el)return; if(!order.length){el.innerHTML='<div class="muted">queue empty - type ids or use an agent chip.</div>';return;} el.innerHTML=order.map((id,i)=>{const p=(window.__providers||[]).find(x=>x.id===id); const nm=p?p.name:id; const mk=p&&p.active?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>'; return '<div class="li"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+esc(nm)+'</b> '+mk+'</span><span class="st"><button data-mv="up:'+i+'" class="ghost">up</button><button data-mv="dn:'+i+'" class="ghost">down</button><button data-mv="rm:'+i+'" class="ghost">x</button></span></div>'; }).join(''); }
@@ -500,6 +509,7 @@ export function createGateway(env, request = fetch) {
               let entry = null;
               try { const pf = JSON.parse(readFileSync(profilesFile(),'utf8')); if (pf && pf.profiles && pf.profiles[name]) entry = pf.profiles[name]; } catch {}
               if (!entry && profiles[name]) entry = profiles[name];
+              if (!entry && BUILTIN_AGENTS[name]) entry = {order:BUILTIN_AGENTS[name].order.slice(), set:{}};
               if (!entry) return fail(res,404,'Profile not found: '+name);
               const out2 = [], seen2 = new Set();
               if (Array.isArray(entry.order)) for (const raw of entry.order){ const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !seen2.has(id)){ seen2.add(id); out2.push(id); } }
