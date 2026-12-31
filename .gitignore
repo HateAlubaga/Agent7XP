@@ -58,3 +58,10 @@ fix_paths.js
 patch_*.js
 fix_ui_en.js
 
+cfg*.json
+diag_*.js
+h2.txt
+h3.txt
+b_*.txt
+page_*.html
+

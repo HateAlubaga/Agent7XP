@@ -275,7 +275,8 @@ function resolveUiPath(){
   const tried = [];
   const d = (typeof import.meta.dirname === 'string') ? import.meta.dirname : '';
   const c = process.cwd();
-  const cands = [d + '/config.html', c + '/config.html', d + '/provider/config.html', c + '/provider/config.html'];
+  const scriptDir = (typeof import.meta.url === 'string') ? (new URL('.', import.meta.url).pathname.replace(/\/$/, '')) : '';
+  const cands = [d + '/config.html', c + '/config.html', d + '/provider/config.html', c + '/provider/config.html', scriptDir + '/config.html', scriptDir + '/provider/config.html'];
   for (const p of cands){ if (p && existsSync(p)) { console.error('[ui] config.html found at', p); return p; } tried.push(p + ':no'); }
   console.error('[ui] config.html NOT FOUND; tried', tried.join(' '));
   return null;
