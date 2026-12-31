@@ -204,3 +204,130 @@ test('normal mode tries both Groq 120b keys, Surplus 120b, own key, then free ba
     'openai/gpt-oss-120b','openai/gpt-oss-120b','openai-gpt-oss-120b','ds/deepseek-v4-flash',
     'gemini-3.1-flash-lite','default','kilo-auto/free']);
 });
+
+async function assistantWithAction(t, action, extra = {}, request) {
+  const orderPath = tempStore(t, ['surplus', 'gemini'], extra);
+  const previousSurplus = process.env.SURPLUS_KEY;
+  process.env.SURPLUS_KEY = 'test-s';
+  t.after(() => {
+    if (previousSurplus === undefined) delete process.env.SURPLUS_KEY;
+    else process.env.SURPLUS_KEY = previousSurplus;
+  });
+  const server = createGateway(process.env, request || (async () => Response.json({
+    choices:[{message:{content:JSON.stringify(action)}}]
+  })));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const result = await (await fetch(base + '/config/assistant', {
+    method:'POST', headers:{'content-type':'application/json'},
+    body:JSON.stringify({messages:[{role:'user', content:'Проверка'}]})
+  })).json();
+  return {result, file:JSON.parse(readFileSync(orderPath,'utf8')), base};
+}
+
+test('assistant preserves explicit provider order', async t => {
+  const {result, file} = await assistantWithAction(t, {action:'set_order', order:['gemini','groq']});
+  assert.deepEqual(result.state.order.slice(0, 2), ['gemini','groq']);
+  assert.deepEqual(file.order.slice(0, 2), ['gemini','groq']);
+});
+
+test('fixed proxy requires a new URL before changing country', async t => {
+  const {result, file} = await assistantWithAction(t, {action:'set_proxy', country:'DE'}, {
+    proxy:{url:'http://user:secret@proxy.example:8080', country:'US'}
+  });
+  assert.equal(result.error, true, JSON.stringify(result));
+  assert.match(result.reply, /без переменной \{country\}/);
+  assert.equal(result.state.proxy.country, 'US');
+  assert.equal(file.proxy.country, 'US');
+});
+
+test('assistant rejects private provider URLs', async t => {
+  const {result, file} = await assistantWithAction(t, {
+    action:'set_provider', id:'custom1', url:'http://127.0.0.1:8080/v1', key:'sk-private'
+  });
+  assert.equal(result.error, true);
+  assert.match(result.reply, /недоступен/);
+  assert.equal(file.providers.custom1, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /sk-private/);
+});
+
+test('TFG client uses streamable HTTP headers and reports an empty queue', async t => {
+  const calls = [];
+  const request = async (url, opts) => {
+    if (url !== 'https://tokensforgood.ai/mcp') {
+      return Response.json({choices:[{message:{content:'{"action":"tfg_run_now"}'}}]});
+    }
+    const body = JSON.parse(opts.body);
+    calls.push({url, headers:opts.headers, body});
+    const sse = value => new Response('event: message\ndata: ' + JSON.stringify(value) + '\n\n', {
+      headers:{'content-type':'text/event-stream', 'mcp-session-id':'test-session'}
+    });
+    if (body.method === 'initialize') {
+      return sse({jsonrpc:'2.0', id:body.id, result:{protocolVersion:'2025-06-18', capabilities:{}}});
+    }
+    if (body.method === 'notifications/initialized') return new Response(null, {status:202});
+    const text = body.params.name === 'claim_org' ? 'No orgs available' : 'No assignment available';
+    return sse({jsonrpc:'2.0', id:body.id, result:{content:[{type:'text', text}]}});
+  };
+  const {base} = await assistantWithAction(t, {action:'tfg_run_now'}, {tfg:{key:'tfg-test'}}, request);
+  let state;
+  for (let i = 0; i < 40; i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    state = await (await fetch(base + '/config.json')).json();
+    if (state.tfg.lastStatus === 'empty') break;
+  }
+  assert.equal(state.tfg.lastStatus, 'empty');
+  assert.ok(calls.every(call => call.headers.accept === 'application/json, text/event-stream'));
+  assert.ok(calls.every(call => call.headers['X-TFG-Api-Key'] === 'tfg-test'));
+  assert.equal(calls[0].headers['MCP-Protocol-Version'], undefined);
+  assert.ok(calls.slice(1).every(call => call.headers['MCP-Protocol-Version'] === '2025-06-18'));
+  assert.ok(calls.slice(1).every(call => call.headers['Mcp-Session-Id'] === 'test-session'));
+  assert.ok(calls.some(call => call.body.params && call.body.params.name === 'claim_org'));
+});
+
+test('TFG validation uses the structured claim id, not a random UUID in text', async t => {
+  const claimId = '123e4567-e89b-42d3-a456-426614174000';
+  const decoyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const calls = [];
+  let llmCalls = 0;
+  const request = async (url, opts) => {
+    if (url !== 'https://tokensforgood.ai/mcp') {
+      llmCalls++;
+      const content = llmCalls === 1
+        ? '{"action":"tfg_run_now"}'
+        : '{"validated_reports":[],"validation_notes":"ok","estimated_tokens":10}';
+      return Response.json({choices:[{message:{content}}]});
+    }
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    const sse = value => new Response('data: ' + JSON.stringify(value) + '\n\n', {headers:{'content-type':'text/event-stream'}});
+    if (body.method === 'initialize') {
+      return sse({jsonrpc:'2.0', id:body.id, result:{protocolVersion:'2025-06-18', capabilities:{}}});
+    }
+    if (body.method === 'notifications/initialized') return new Response(null, {status:202});
+    if (body.params.name === 'get_next_validation') {
+      return sse({jsonrpc:'2.0', id:body.id, result:{
+        content:[{type:'text', text:'Задание ' + decoyId}],
+        structuredContent:{claim_id:claimId}
+      }});
+    }
+    if (body.params.name === 'get_methodology') {
+      return sse({jsonrpc:'2.0', id:body.id, result:{content:[{type:'text', text:'Методика'}]}});
+    }
+    if (body.params.name === 'submit_validation') {
+      assert.equal(body.params.arguments.claim_id, claimId);
+      return sse({jsonrpc:'2.0', id:body.id, result:{content:[{type:'text', text:'ok'}]}});
+    }
+    throw new Error('unexpected TFG call ' + body.params.name);
+  };
+  const {base} = await assistantWithAction(t, {action:'tfg_run_now'}, {tfg:{key:'tfg-test'}}, request);
+  let state;
+  for (let i = 0; i < 40; i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    state = await (await fetch(base + '/config.json')).json();
+    if (state.tfg.lastStatus === 'validated') break;
+  }
+  assert.equal(state.tfg.lastStatus, 'validated', JSON.stringify(state.tfg));
+  assert.ok(calls.some(call => call.params && call.params.name === 'submit_validation'));
+});

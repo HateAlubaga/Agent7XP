@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { ProxyAgent, fetch as undiciFetch } from 'undici';
+import { Agent, ProxyAgent, fetch as undiciFetch } from 'undici';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
@@ -65,26 +65,54 @@ async function refreshCloudruToken(env){
 
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
-function writeOrderFile(list){ try{ const p=orderFile(); writeFileSync(p, JSON.stringify({order:list.slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings, proxy:proxySettings, tfg:tfgSettings},null,2),'utf8'); console.error('[dbg-write] WROTE '+p+' order len='+list.length); return true; }catch(e){ console.error('[dbg-write] FAIL '+e.message); return false; } }
-function currentOrder(){
-  let saved = baseOrder.slice();
+function writeOrderFile(list, explicit = false){
+  try {
+    const p = orderFile();
+    writeFileSync(p, JSON.stringify({
+      order:list.slice(), orderExplicit:explicit, set:appliedSet,
+      models:modelOverrides, routes:routeSettings, providers:providerSettings,
+      proxy:proxySettings, tfg:tfgSettings
+    }, null, 2), 'utf8');
+    return true;
+  } catch (e) {
+    console.error('[dbg-write] FAIL ' + e.message);
+    return false;
+  }
+}
+function savedOrderState(){
   try {
     const j = JSON.parse(readFileSync(orderFile(),'utf8'));
     if (Array.isArray(j.order) && j.order.length) {
-      const valid = [...new Set(j.order.filter(id => PROVIDER_IDS.includes(id)))];
-      if (valid.length) saved = valid;
+      const order = [...new Set(j.order.filter(id => PROVIDER_IDS.includes(id)))];
+      if (order.length) return {order, explicit:j.orderExplicit !== false};
     }
   } catch {}
-  const preferred = routeSettings.length ? routeConfig().map(r => r.provider) : [];
+  return {order:baseOrder.slice(), explicit:false};
+}
+function currentOrder(){
+  const savedState = savedOrderState();
+  const preferred = !savedState.explicit && routeSettings.length ? routeConfig().map(r => r.provider) : [];
   const seen = new Set();
   const out = [];
-  for (const id of [...preferred, ...saved, ...baseOrder]) {
+  for (const id of [...preferred, ...savedState.order, ...baseOrder]) {
     if (!PROVIDER_IDS.includes(id) || seen.has(id)) continue;
     seen.add(id); out.push(id);
   }
   return out;
 }
-function ensureOrderFileHasCloudru(){ try{ const p=orderFile(); const raw=readFileSync(p,'utf8'); if(!raw || !raw.trim()){ writeOrderFile(baseOrder); return; } const j=JSON.parse(raw); if(Array.isArray(j.order)&&!j.order.includes('cloudru')){ const known=new Set(j.order.filter(id=>PROVIDER_IDS.includes(id))); const out=[...j.order.slice(), ...baseOrder.filter(id=>!known.has(id))]; writeOrderFile(out); } }catch(e){ try{ writeOrderFile(baseOrder); }catch{} } }
+function ensureOrderFileHasCloudru(){
+  try {
+    const p = orderFile();
+    const raw = readFileSync(p,'utf8');
+    if (!raw || !raw.trim()) { writeOrderFile(baseOrder); return; }
+    const j = JSON.parse(raw);
+    if (Array.isArray(j.order) && !j.order.includes('cloudru')) {
+      const known = new Set(j.order.filter(id => PROVIDER_IDS.includes(id)));
+      const out = [...j.order.slice(), ...baseOrder.filter(id => !known.has(id))];
+      writeOrderFile(out, j.orderExplicit !== false);
+    }
+  } catch { try { writeOrderFile(baseOrder); } catch {} }
+}
 
 
 function loadOrderFile(env){
@@ -128,7 +156,11 @@ function loadOrderFile(env){
     return true;
   } catch { return false; }
 }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings, proxy:proxySettings, tfg:tfgSettings},null,2),'utf8'); return true; } catch { return false; } }
+function saveOrderFile(){
+  try {
+    return writeOrderFile(currentOrder().slice(), savedOrderState().explicit);
+  } catch { return false; }
+}
 console.error('[cloudru-oauth] startup key present: ' + (!!process.env.CLOUDRU_KEY) + ' dot-split: ' + ((process.env.CLOUDRU_KEY || '').split('.').length === 2));
 
 const profilesFile = () => process.env.CHAIN_PROFILES_FILE || 'chain-profiles.json';
@@ -165,7 +197,7 @@ function applyProfile(env, p, persist){
       const seen = new Set();
       for (const raw of p.order){ const id = String(raw).trim(); if (id && PROVIDER_IDS.includes(id) && !seen.has(id)){ seen.add(id); out.push(id); } }
       for (const id of baseOrder){ if (!seen.has(id)){ seen.add(id); out.push(id); } }
-      if (out.length) writeOrderFile(out), changed = true;
+      if (out.length) writeOrderFile(out, true), changed = true;
     }
     if (p.set && typeof p.set === 'object') for (const [id,v] of Object.entries(p.set)) { applySlotValue(env, String(id), v); changed = true; }
   }
@@ -280,14 +312,29 @@ function privateIPv4(ip){
   if (p.length !== 4 || p.some(n => !Number.isInteger(n))) return true;
   return p[0] === 0 || p[0] === 10 || p[0] === 127 || (p[0] === 169 && p[1] === 254) ||
     (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168) ||
-    (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || p[0] >= 224;
+    (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || (p[0] === 198 && (p[1] === 18 || p[1] === 19)) ||
+    (p[0] === 192 && p[1] === 0 && p[2] === 0) || (p[0] === 192 && p[1] === 0 && p[2] === 2) ||
+    (p[0] === 198 && p[1] === 51 && p[2] === 100) || (p[0] === 203 && p[1] === 0 && p[2] === 113) || p[0] >= 224;
 }
 function privateIP(ip){
   const v = isIP(ip);
   if (v === 4) return privateIPv4(ip);
   if (v === 6) {
-    const s = ip.toLowerCase();
-    return s === '::1' || s === '::' || s.startsWith('fc') || s.startsWith('fd') || s.startsWith('fe8') || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb');
+    const s = ip.toLowerCase().replace(/^\[|\]$/g, '');
+    if (s.startsWith('::ffff:')) {
+      const tail = s.slice(7);
+      if (isIP(tail) === 4) return privateIPv4(tail);
+      const hex = tail.split(':');
+      if (hex.length === 2 && /^[0-9a-f]{1,4}$/.test(hex[0]) && /^[0-9a-f]{1,4}$/.test(hex[1])) {
+        const n = parseInt(hex[0], 16), m = parseInt(hex[1], 16);
+        return privateIPv4(`${n >> 8}.${n & 255}.${m >> 8}.${m & 255}`);
+      }
+      return true;
+    }
+    if (s === '::1' || s === '::') return true;
+    if (/^(fc|fd|fe[89ab]|ff)/i.test(s)) return true;
+    if (s.startsWith('2001:db8') || s.startsWith('2001:10:') || s.startsWith('2001:2:')) return true;
+    return false;
   }
   return true;
 }
@@ -295,10 +342,31 @@ async function assertPublicHttpUrl(raw){
   let u;
   try { u = new URL(String(raw)); } catch { throw Error('Нужен полный http(s):// адрес.'); }
   if (!['http:','https:'].includes(u.protocol) || u.username || u.password) throw Error('Нужен публичный HTTP(S) адрес без логина и пароля в строке.');
-  if (!u.hostname || u.hostname === 'localhost' || u.hostname.endsWith('.local')) throw Error('Этот адрес недоступен для проверки.');
-  const addresses = isIP(u.hostname) ? [{address:u.hostname}] : await lookup(u.hostname, {all:true, verbatim:true});
+  const hostname = u.hostname.replace(/^\[|\]$/g, '');
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.local')) throw Error('Этот адрес недоступен для проверки.');
+  const addresses = isIP(hostname) ? [{address:hostname}] : await lookup(hostname, {all:true, verbatim:true});
   if (!addresses.length || addresses.some(x => privateIP(x.address))) throw Error('Этот адрес недоступен для проверки.');
   return u.href;
+}
+function publicLookup(hostname, options, callback){
+  lookup(hostname, {all:true, verbatim:true}).then(addresses => {
+    const allowed = addresses.filter(x => !privateIP(x.address));
+    if (!allowed.length) {
+      const error = Error('Этот адрес недоступен для проверки.');
+      error.code = 'ENOTFOUND';
+      callback(error);
+      return;
+    }
+    if (options && options.all) callback(null, allowed);
+    else callback(null, allowed[0].address, allowed[0].family);
+  }).catch(callback);
+}
+const publicDispatcher = new Agent({ connect: { lookup: publicLookup } });
+function fetchPublicRequest(request, url, opts = {}){
+  if (request !== fetch) return request(url, opts);
+  // Research pages are untrusted: never let a proxy resolve and connect to private addresses.
+  // Direct provider/model calls still use the configured proxy.
+  return undiciFetch(url, {...opts, dispatcher:publicDispatcher});
 }
 function applyStoredProvider(env, id, p){
   if (!PROVIDER_IDS.includes(id) || !p || typeof p !== 'object') return;
@@ -665,7 +733,7 @@ async function webSearch(query, request){
 async function fetchPublicPage(raw, request){
   let current = await assertPublicHttpUrl(raw);
   for (let redirects = 0; redirects < 4; redirects++) {
-    const r = await providerFetch(request, current, {
+    const r = await fetchPublicRequest(request, current, {
       headers:{'user-agent':'Mozilla/5.0','accept':'text/html,text/plain;q=0.9'},
       redirect:'manual', signal:AbortSignal.timeout(25000)
     });
@@ -706,11 +774,16 @@ function tfgText(result){
 }
 
 function newTfgSession(request){
-  let sessionId = '', id = 0;
+  let sessionId = '', id = 0, protocolVersion = '';
   const rpc = async (method, params = {}) => {
     if (!tfgSettings.key) throw Error('Не задан ключ Tokens for Good.');
-    const headers = {'content-type':'application/json','X-TFG-Api-Key':tfgSettings.key};
+    const headers = {
+      'content-type':'application/json',
+      accept:'application/json, text/event-stream',
+      'X-TFG-Api-Key':tfgSettings.key
+    };
     if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+    if (protocolVersion) headers['MCP-Protocol-Version'] = protocolVersion;
     const notification = method.startsWith('notifications/');
     const r = await providerFetch(request, 'https://tokensforgood.ai/mcp', {
       method:'POST', headers, redirect:'error', signal:AbortSignal.timeout(45000),
@@ -722,8 +795,19 @@ function newTfgSession(request){
       if (!r.ok) throw Error('TFG: HTTP ' + r.status);
       return {};
     }
-    const data = await r.json().catch(() => null);
+    const type = r.headers.get('content-type') || '';
+    const body = await r.text();
+    let data = null;
+    if (type.includes('text/event-stream')) {
+      for (const line of body.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        try { const event = JSON.parse(line.slice(5).trim()); if (event && (event.result || event.error)) data = event; } catch {}
+      }
+    } else {
+      try { data = JSON.parse(body); } catch {}
+    }
     if (!r.ok || !data || data.error) throw Error('TFG: ' + (data && data.error && data.error.message || ('HTTP ' + r.status)));
+    if (method === 'initialize' && data.result && typeof data.result.protocolVersion === 'string') protocolVersion = data.result.protocolVersion;
     return data;
   };
   return {
@@ -742,24 +826,31 @@ function newTfgSession(request){
 function isUuid(value){
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
-function findClaimId(text){
-  const raw = String(text || '');
-  try {
-    const data = JSON.parse(raw);
-    const direct = data && (data.claim_id || data.claimId);
-    if (isUuid(direct)) return direct;
+function findClaimId(rawResult, ...fallbackTexts){
+  const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+  for (const source of [rawResult && rawResult.result && rawResult.result.structuredContent, ...fallbackTexts]) {
+    if (!source) continue;
+    let data = source;
+    if (typeof source === 'string') {
+      try { data = JSON.parse(source); }
+      catch {
+        const match = source.match(new RegExp('claim_?id["\'\\s:=]+(' + uuid + ')', 'i'));
+        if (match) return match[1];
+        continue;
+      }
+    }
     const seen = new Set();
     const stack = [data];
     while (stack.length) {
       const value = stack.shift();
       if (!value || typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
-      if (isUuid(value.claim_id)) return value.claim_id;
+      const claimId = value.claim_id || value.claimId;
+      if (isUuid(claimId)) return claimId;
       for (const nested of Object.values(value)) if (nested && typeof nested === 'object') stack.push(nested);
     }
-  } catch {}
-  const match = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-  return match ? match[0] : '';
+  }
+  return '';
 }
 
 async function researchTfgClaim(session, brief, request){
@@ -832,19 +923,28 @@ async function runTfgOnce(env, request){
   if (tfgRuntime.busy) return {busy:true};
   tfgRuntime.busy = true;
   tfgRunEnv = env;
-  let researchClaimId = '';
+  let activeClaimId = '';
+  let session = null;
   try {
-    const session = newTfgSession(request);
+    session = newTfgSession(request);
     await session.init();
     let result = await session.tool('get_next_validation');
     if (!/No assignment available/i.test(result.text) && !result.isError) {
+      activeClaimId = findClaimId(result.raw, result.text);
+      if (!activeClaimId) throw Error('TFG не вернул claim_id для валидации.');
       tfgSettings.last = 'Есть задание на валидацию — обрабатываю.';
-      return await processTfgValidation(session, result.text, request);
+      const done = await processTfgValidation(session, result.text, request, activeClaimId);
+      activeClaimId = '';
+      return done;
     }
     result = await session.tool('get_next_consolidation');
     if (!/No assignment available/i.test(result.text) && !result.isError) {
+      activeClaimId = findClaimId(result.raw, result.text);
+      if (!activeClaimId) throw Error('TFG не вернул claim_id для консолидации.');
       tfgSettings.last = 'Есть задание на консолидацию — обрабатываю.';
-      return await processTfgConsolidation(session, result.text, request);
+      const done = await processTfgConsolidation(session, result.text, request, activeClaimId);
+      activeClaimId = '';
+      return done;
     }
     result = await session.tool('claim_org', {platform:'agent7xp-gateway'});
     if (/No orgs available/i.test(result.text)) {
@@ -853,14 +953,14 @@ async function runTfgOnce(env, request){
       return {ok:true, empty:true, message:tfgSettings.last};
     }
     if (result.isError) throw Error('TFG: ' + result.text.slice(0, 300));
-    const claimId = findClaimId(result.text);
+    const claimId = findClaimId(result.raw, result.text);
     if (!claimId) throw Error('TFG не вернул claim_id: ' + result.text.slice(0, 200));
-    researchClaimId = claimId;
+    activeClaimId = claimId;
     tfgSettings.last = 'Получена организация, исследую…';
     const research = await researchTfgClaim(session, result.text, request);
     if (research.released) {
       await session.tool('release_claim', {claim_id:claimId});
-      researchClaimId = '';
+      activeClaimId = '';
       tfgSettings.last = 'Задание освобождено: исследование не выполнено.';
       tfgSettings.lastStatus = 'released';
       return {ok:true, released:true};
@@ -874,16 +974,16 @@ async function runTfgOnce(env, request){
       no_evidence:research.noEvidence === true
     });
     if (submitted.isError) throw Error('TFG отклонил отчёт: ' + submitted.text.slice(0, 500));
-    researchClaimId = '';
+    activeClaimId = '';
     tfgSettings.last = research.noEvidence ? 'Отправлен честный отчёт: доказательств не найдено.' : 'Отчёт отправлен в Tokens for Good.';
     tfgSettings.lastStatus = 'submitted';
     return {ok:true, submitted:true, noEvidence:research.noEvidence === true};
   } catch (e) {
-    if (researchClaimId) {
+    if (activeClaimId) {
       try {
-        const session = newTfgSession(request);
-        await session.init();
-        await session.tool('release_claim', {claim_id:researchClaimId});
+        if (!session) { session = newTfgSession(request); await session.init(); }
+        const released = await session.tool('release_claim', {claim_id:activeClaimId});
+        if (released.isError) console.error('[tfg] release failed: ' + released.text.slice(0, 120));
       } catch {}
     }
     tfgSettings.last = redactSecrets(maskedError(e));
@@ -897,8 +997,7 @@ async function runTfgOnce(env, request){
   }
 }
 
-async function processTfgValidation(session, text, request){
-  const claimId = findClaimId(text);
+async function processTfgValidation(session, text, request, claimId){
   const methodology = await session.tool('get_methodology', {step:'validate'});
   const answer = await completeWithChain(tfgRunEnv, [
     {role:'system', content:'Ты валидатор Tokens for Good. Используй ТОЛЬКО переданные кэшированные страницы. Ничего не добавляй. Верни ТОЛЬКО JSON: {"validated_reports":[{"claim_id":"...","report_markdown":"..."}],"validation_notes":"...","estimated_tokens":1234}. Если отчёты чистые, верни пустой массив. Можно удалять неподтверждённые строки и исправлять цитаты дословно по кэшу.'},
@@ -918,8 +1017,7 @@ async function processTfgValidation(session, text, request){
   return {ok:true, validated:true};
 }
 
-async function processTfgConsolidation(session, text, request){
-  const claimId = findClaimId(text);
+async function processTfgConsolidation(session, text, request, claimId){
   const methodology = await session.tool('get_methodology', {step:'consolidate'});
   const answer = await completeWithChain(tfgRunEnv, [
     {role:'system', content:'Ты консолидатор Tokens for Good. Объедини отчёты строго по методике, не выдумывай доказательства. Верни ТОЛЬКО JSON: {"report_markdown":"...","disagreement_rows":[],"estimated_tokens":1234}.'},
@@ -961,7 +1059,7 @@ const ASSISTANT_SYSTEM = `Ты — встроенный ИИ-помощник Ag
 {"action":"set_order","order":["groq","gemini"]} — поставить указанных провайдеров первыми;
 {"action":"set_routes","routes":[{"id":"geo|agent7xp|tfg","provider":"groq"}]} — назначить провайдера сценариям;
 {"action":"check_providers"} — проверить активных провайдеров через /models и короткий запрос;
-{"action":"set_proxy","url":"http://логин-{country}:пароль@host:port","country":"US"} — сохранить HTTP(S)-прокси и страну; {country} заменяется кодом страны в нижнем регистре, {COUNTRY} — в верхнем. Если прокси уже настроен, для смены страны достаточно country без url;
+{"action":"set_proxy","url":"http://логин-{country}:пароль@host:port","country":"US"} — сохранить HTTP(S)-прокси и страну; {country} заменяется кодом страны в нижнем регистре, {COUNTRY} — в верхнем. Если в сохранённом адресе есть {country}, для смены страны достаточно country без url;
 {"action":"clear_proxy"} — отключить прокси;
 {"action":"check_proxy"} — проверить, через какую страну сейчас идёт выход;
 {"action":"tfg_status"} — состояние Tokens for Good;
@@ -1019,7 +1117,7 @@ async function executeAssistantAction(env, request, action){
     if (!Array.isArray(action.order)) return {reply:'Нужен список провайдеров.', error:true};
     const order = applyOrder(action.order);
     if (!order.length) return {reply:'Не удалось изменить порядок.', error:true};
-    writeOrderFile(order);
+    writeOrderFile(order, true);
     saveOrderFile();
     return {reply:'Порядок сохранён: ' + order.slice(0, 6).join(' → ') + (order.length > 6 ? '…' : ''), state:assistantState(env)};
   }
@@ -1057,6 +1155,9 @@ async function executeAssistantAction(env, request, action){
     if (action.country && !country) return {reply:'Страна задаётся двумя буквами: US, DE, RU.', error:true};
     if (!raw && action.country) {
       if (!proxySettings.url) return {reply:'Сначала задай адрес HTTP(S)-прокси, потом можно будет менять страну.'};
+      if (!proxySettings.url.includes('{country}') && !proxySettings.url.includes('{COUNTRY}')) {
+        return {reply:'Этот прокси без переменной {country}: для смены страны пришли новый URL с {country}.', error:true};
+      }
       proxySettings.country = country;
       proxyAgents.clear();
       saveOrderFile();
@@ -1389,7 +1490,12 @@ export function createGateway(env, request = fetch) {
           ], request, 1400);
           const action = parseAction(answer);
           const result = action ? await executeAssistantAction(env, request, action) : {reply:answer.trim()};
-          return json(res,200,{reply:redactSecrets(result.reply, env), state:result.state || assistantState(env), action:action && action.action || null});
+           return json(res,200,{
+             reply:redactSecrets(result.reply, env),
+             state:result.state || assistantState(env),
+             action:action && action.action || null,
+             ...(result.error ? {error:true} : {})
+           });
         } catch (e) {
           return json(res,200,{reply:'Не удалось выполнить: ' + redactSecrets(maskedError(e), env), state:assistantState(env), error:true});
         }
@@ -1437,7 +1543,7 @@ export function createGateway(env, request = fetch) {
               const out2 = [], seen2 = new Set();
               if (Array.isArray(entry.order)) for (const raw of entry.order){ const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !seen2.has(id)){ seen2.add(id); out2.push(id); } }
               for (const id of baseOrder){ if (!seen2.has(id)){ seen2.add(id); out2.push(id); } }
-              if (out2.length) { writeOrderFile(out2); }
+              if (out2.length) { writeOrderFile(out2, true); }
               // re-read in-memory order from disk so currentOrder()/snapshot use the same truth
               try { const mf = JSON.parse(readFileSync(orderFile(),'utf8')); if (Array.isArray(mf.order)&&mf.order.length){ baseOrder.length=0; baseOrder.push(...mf.order); } } catch {}
               if (entry.set && typeof entry.set === 'object') for (const [id,v] of Object.entries(entry.set)) applySlotValue(env, String(id), v);
@@ -1477,7 +1583,7 @@ export function createGateway(env, request = fetch) {
              const nov = []; const nseen = new Set();
              for (const raw of String(ord).split(/[,\s]+/)) { const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !nseen.has(id)){ nseen.add(id); nov.push(id); } }
              for (const id of baseOrder){ if(!nseen.has(id)){ nseen.add(id); nov.push(id); } }
-             if (nov.length) writeOrderFile(nov);
+              if (nov.length) writeOrderFile(nov, true);
            }
            if (set && typeof set === 'object') for (const [id,v] of Object.entries(set)) {
              if (!PROVIDER_IDS.includes(id)) continue;

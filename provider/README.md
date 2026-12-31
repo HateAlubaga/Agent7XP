@@ -14,6 +14,15 @@ HTTP(S)-прокси; в Docker она ставится через `npm ci`. Н�
 указать в настройках сервиса на сайте Railway. Переменные задаются командой
 `railway variable set` или на сайте. Railway больше не применяет
 `railway.json`, поэтому конфигурация хранится на сайте, а не в репозитории.
+Для сохранения ключей и настроек помощника между перезапусками подключите том
+Railway к `/data`:
+
+```powershell
+railway volume add --mount-path /data
+```
+
+Docker-образ использует `/data/chain-order.json` и `/data/chain-profiles.json`.
+Entry point меняет владельца тома на `node`, затем запускает сервер без root-прав.
 
 Переменные в **Variables**:
 
@@ -40,6 +49,7 @@ HTTP(S)-прокси; в Docker она ставится через `npm ci`. Н�
 | `GROQ_MODEL` / `SURPLUS_MODEL` / `ANYMODEL_MODEL` | Модель одного маршрута (Groq, Surplus, AnyModel). Устаревшие `GROQ_FAST`/`GROQ_DEEP`, `SURPLUS_FAST`/`SURPLUS_DEEP` работают как запасные. |
 | `RPM` | Максимум запросов в минуту на токен, по умолчанию 12. Счётчик хранится в памяти одной реплики, сбрасывается при рестарте. |
 | `CHAIN_ORDER_FILE` | Путь к файлу сохранённой очереди (по умолчанию `chain-order.json` рядом с server.mjs). Страница /config пишет очередь сюда; при старте шлюз читает её обратно. |
+| `CHAIN_PROFILES_FILE` | Путь к профилям сценариев (по умолчанию `chain-profiles.json` рядом с server.mjs). |
 | `PROXY_URL` | Необязательный HTTP(S)-прокси для доступа через другую страну. В адресе можно использовать `{country}` (код в нижнем регистре) или `{COUNTRY}`. |
 | `PROXY_COUNTRY` | Код страны для `{country}`: `US`, `DE`, `RU` и т.п. |
 | `TFG_API_KEY` | Ключ Tokens for Good. Его также можно передать ИИ-помощнику на `/config`; в ответы он не возвращается. |
