@@ -1072,6 +1072,81 @@ const ASSISTANT_SYSTEM = `Ты — встроенный ИИ-помощник Ag
 Для доступа по странам объясни: нужен HTTP(S)-прокси, страна выбирается кодом (US, DE, RU и т.п.), желательно с {country} в логине. Если пользователь просто выбрал страну, но прокси не настроен, попроси адрес прокси.
 После смены настроек кратко сообщи результат. Не предлагай ручные формы.`;
 
+const assistantProviderAliases = {
+  groq:['groq','грок'],
+  surplus:['surplus'],
+  any:['anymodel','any model','any-model'],
+  gemini:['gemini','джемини','гемини'],
+  gigachat:['gigachat','гигачат'],
+  cloudru:['cloud.ru','cloudru','cloud ru','клауд'],
+  deepseek:['deepseek','дипсик'],
+  openrouter:['openrouter'],
+  zai:['z.ai','z ai','zai'],
+  opencode:['opencode','open code'],
+  llm7:['llm7','llm 7'],
+  kilo:['kilo'],
+  custom1:['custom1','custom 1','кастом1'],
+  custom2:['custom2','custom 2','кастом2'],
+  custom3:['custom3','custom 3','кастом3']
+};
+const assistantCountryNames = {
+  US:['сша','usa','соединенн'], DE:['германи','germany'], RU:['росси','russia'],
+  NL:['нидерланд','голланд'], FI:['финлянд'], FR:['франц'],
+  GB:['великобритан','британ','uk'], PL:['польш'], KZ:['казахстан'],
+  TR:['турци'], AE:['оаэ','эмират'], SG:['сингапур'], JP:['япони'],
+  CA:['канад'], SE:['швеци'], CH:['швейцари']
+};
+function providersMentionedIn(text){
+  const lower = text.toLowerCase();
+  const found = [];
+  for (const [id, aliases] of Object.entries(assistantProviderAliases)) {
+    const positions = aliases.map(alias => lower.indexOf(alias)).filter(index => index >= 0);
+    if (positions.length) found.push({id, index:Math.min(...positions)});
+  }
+  return found.sort((a, b) => a.index - b.index).map(x => x.id);
+}
+function assistantCountryIn(text){
+  const lower = text.toLowerCase();
+  for (const [code, names] of Object.entries(assistantCountryNames)) {
+    if (names.some(name => lower.includes(name))) return code;
+  }
+  const match = text.match(/(?:^|\s)([A-Za-z]{2})(?=$|[\s.,!?])/);
+  return match && assistantCountryNames[match[1].toUpperCase()] ? match[1].toUpperCase() : '';
+}
+function localAssistantAction(text){
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const providers = providersMentionedIn(raw);
+  const tfg = /tokens?\s*for\s*good|\btfg\b/i.test(raw);
+  const hasSecret = /https?:\/\/|\b(?:api[_\s-]?key|ключ|sk-[a-z0-9])/i.test(raw);
+
+  if (tfg) {
+    if (/останови|стоп|выключи/i.test(raw)) return {action:'tfg_stop'};
+    if (/запусти|старт|начни|включи/i.test(raw)) {
+      if (/одн\w*\s+проверк|прямо\s+сейчас|сейчас|run\s+now/i.test(raw)) return {action:'tfg_run_now'};
+      const minutes = Number(raw.match(/(\d{1,4})\s*(?:мин|минут|minutes?)/i)?.[1]) || 30;
+      return {action:'tfg_start', intervalMinutes:Math.max(5, Math.min(1440, minutes))};
+    }
+    if (/статус|состояни/i.test(raw)) return {action:'tfg_status'};
+    return null;
+  }
+  if (/провер/i.test(raw) && /прокси|стран/i.test(raw)) return {action:'check_proxy'};
+  if (/удали|отключи|убери|без/i.test(raw) && /прокси/i.test(raw)) return {action:'clear_proxy'};
+  if (/прокси/i.test(raw) && /смени|поставь|переключи|выбери|используй|настрой|подключи/i.test(raw)) {
+    const url = raw.match(/https?:\/\/\S+/i)?.[0].replace(/[),.;]+$/, '') || '';
+    const country = assistantCountryIn(raw);
+    if (url || country) return {action:'set_proxy', ...(url ? {url} : {}), ...(country ? {country} : {})};
+  }
+  if (!hasSecret && providers.length && /порядк|постав.*перв|первым|первой/i.test(raw)) {
+    return {action:'set_order', order:providers};
+  }
+  if (/^(?:покажи\s+|показать\s+)?(?:статус|состояние)(?:\s+сервера)?[.!?\s]*$/i.test(raw)) return {action:'status'};
+  if (/^(?:помощь|help|что ты умеешь)[.!?\s]*$/i.test(raw)) return {action:'help'};
+  if (lower === 'статус') return {action:'status'};
+  return null;
+}
+
 function assistantState(env){
   const snap = snapshotOf(env);
   return {
@@ -1484,12 +1559,19 @@ export function createGateway(env, request = fetch) {
           return fail(res,400,'Проверь сообщения.');
         }
         try {
-          const answer = await completeWithChain(env, [
-            {role:'system', content:ASSISTANT_SYSTEM},
-            ...messages.slice(-20).map(m => ({role:m.role, content:m.content}))
-          ], request, 1400);
-          const action = parseAction(answer);
-          const result = action ? await executeAssistantAction(env, request, action) : {reply:answer.trim()};
+          const userText = messages.findLast(m => m.role === 'user')?.content || '';
+          let action = localAssistantAction(userText);
+          let result;
+          if (action) {
+            result = await executeAssistantAction(env, request, action);
+          } else {
+            const answer = await completeWithChain(env, [
+              {role:'system', content:ASSISTANT_SYSTEM},
+              ...messages.slice(-20).map(m => ({role:m.role, content:m.content}))
+            ], request, 1400);
+            action = parseAction(answer);
+            result = action ? await executeAssistantAction(env, request, action) : {reply:answer.trim()};
+          }
            return json(res,200,{
              reply:redactSecrets(result.reply, env),
              state:result.state || assistantState(env),

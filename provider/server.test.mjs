@@ -205,7 +205,7 @@ test('normal mode tries both Groq 120b keys, Surplus 120b, own key, then free ba
     'gemini-3.1-flash-lite','default','kilo-auto/free']);
 });
 
-async function assistantWithAction(t, action, extra = {}, request) {
+async function assistantWithAction(t, action, extra = {}, request, content = 'Проверка') {
   const orderPath = tempStore(t, ['surplus', 'gemini'], extra);
   const previousSurplus = process.env.SURPLUS_KEY;
   process.env.SURPLUS_KEY = 'test-s';
@@ -221,7 +221,7 @@ async function assistantWithAction(t, action, extra = {}, request) {
   const base = `http://127.0.0.1:${server.address().port}`;
   const result = await (await fetch(base + '/config/assistant', {
     method:'POST', headers:{'content-type':'application/json'},
-    body:JSON.stringify({messages:[{role:'user', content:'Проверка'}]})
+    body:JSON.stringify({messages:[{role:'user', content}]})
   })).json();
   return {result, file:JSON.parse(readFileSync(orderPath,'utf8')), base};
 }
@@ -230,6 +230,30 @@ test('assistant preserves explicit provider order', async t => {
   const {result, file} = await assistantWithAction(t, {action:'set_order', order:['gemini','groq']});
   assert.deepEqual(result.state.order.slice(0, 2), ['gemini','groq']);
   assert.deepEqual(file.order.slice(0, 2), ['gemini','groq']);
+});
+
+test('assistant executes plain Russian commands without relying on model wording', async t => {
+  const noModel = async () => { throw new Error('model should not be called'); };
+  const {result, file} = await assistantWithAction(t, null, {}, noModel,
+    'Поставь первым Groq, затем Surplus, затем AnyModel');
+  assert.equal(result.action, 'set_order', JSON.stringify(result));
+  assert.deepEqual(result.state.order.slice(0, 3), ['groq','surplus','any']);
+  assert.deepEqual(file.order.slice(0, 3), ['groq','surplus','any']);
+  assert.equal(file.orderExplicit, true);
+
+  const status = await assistantWithAction(t, null, {}, noModel, 'Покажи статус');
+  assert.equal(status.result.action, 'status');
+  assert.match(status.result.reply, /Активны:/);
+});
+
+test('assistant changes proxy country from plain Russian', async t => {
+  const noModel = async () => { throw new Error('model should not be called'); };
+  const {result, file} = await assistantWithAction(t, null, {
+    proxy:{url:'http://user-{country}:secret@proxy.example:8080', country:'US'}
+  }, noModel, 'Смени страну на Германию через прокси');
+  assert.equal(result.action, 'set_proxy', JSON.stringify(result));
+  assert.equal(result.state.proxy.country, 'DE');
+  assert.equal(file.proxy.country, 'DE');
 });
 
 test('fixed proxy requires a new URL before changing country', async t => {
