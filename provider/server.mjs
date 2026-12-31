@@ -6,11 +6,35 @@ import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
-export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo'];
+export const PROVIDER_IDS = ['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo','custom1','custom2','custom3'];
 
-const baseOrder = ['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo'];
+const baseOrder = ['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo','custom1','custom2','custom3'];
 
 const appliedSet = {};
+const modelOverrides = {};
+
+const ROUTE_IDS = ['geo','agent7xp','tfg'];
+const DEFAULT_ROUTE_PROVIDERS = {geo:'cloudru', agent7xp:'groq', tfg:'llm7'};
+let routeSettings = [];
+let providerSettings = {};
+
+function defaultRouteSettings(){
+  return ROUTE_IDS.map(id => ({id, provider:DEFAULT_ROUTE_PROVIDERS[id]}));
+}
+function normalizeRouteSettings(raw){
+  const selected = new Map(), order = [];
+  if (Array.isArray(raw)) for (const r of raw) {
+    if (!r || !ROUTE_IDS.includes(r.id) || selected.has(r.id)) continue;
+    if (!PROVIDER_IDS.includes(r.provider)) continue;
+    selected.set(r.id, {id:r.id, provider:r.provider});
+    order.push(r.id);
+  }
+  for (const id of ROUTE_IDS) if (!selected.has(id)) order.push(id);
+  return order.map(id => selected.get(id) || {id, provider:DEFAULT_ROUTE_PROVIDERS[id]});
+}
+function routeConfig(){
+  return routeSettings.length ? normalizeRouteSettings(routeSettings) : defaultRouteSettings();
+}
 
 const cloudruTokCache = { token: '', exp: 0, started: false, lastErr: '' };
 async function refreshCloudruToken(env){
@@ -34,20 +58,45 @@ async function refreshCloudruToken(env){
 
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
-function writeOrderFile(list){ try{ const p=orderFile(); writeFileSync(p, JSON.stringify({order:list.slice(), set:appliedSet},null,2),'utf8'); console.error('[dbg-write] WROTE '+p+' order len='+list.length); return true; }catch(e){ console.error('[dbg-write] FAIL '+e.message); return false; } }
-function currentOrder(){ let out = baseOrder.slice(); try{ const j=JSON.parse(readFileSync(orderFile(),'utf8')); if(Array.isArray(j.order)&&j.order.length){
-      const known = new Set(j.order.filter(id=>PROVIDER_IDS.includes(id)));
-      const missing = baseOrder.filter(id=>!known.has(id));
-      out = missing.length ? [...j.order.slice(), ...missing] : j.order.slice();
-    } }catch{} return out; }
+function writeOrderFile(list){ try{ const p=orderFile(); writeFileSync(p, JSON.stringify({order:list.slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings},null,2),'utf8'); console.error('[dbg-write] WROTE '+p+' order len='+list.length); return true; }catch(e){ console.error('[dbg-write] FAIL '+e.message); return false; } }
+function currentOrder(){
+  let saved = baseOrder.slice();
+  try {
+    const j = JSON.parse(readFileSync(orderFile(),'utf8'));
+    if (Array.isArray(j.order) && j.order.length) {
+      const valid = [...new Set(j.order.filter(id => PROVIDER_IDS.includes(id)))];
+      if (valid.length) saved = valid;
+    }
+  } catch {}
+  const preferred = routeSettings.length ? routeConfig().map(r => r.provider) : [];
+  const seen = new Set();
+  const out = [];
+  for (const id of [...preferred, ...saved, ...baseOrder]) {
+    if (!PROVIDER_IDS.includes(id) || seen.has(id)) continue;
+    seen.add(id); out.push(id);
+  }
+  return out;
+}
 function ensureOrderFileHasCloudru(){ try{ const p=orderFile(); const raw=readFileSync(p,'utf8'); if(!raw || !raw.trim()){ writeOrderFile(baseOrder); return; } const j=JSON.parse(raw); if(Array.isArray(j.order)&&!j.order.includes('cloudru')){ const known=new Set(j.order.filter(id=>PROVIDER_IDS.includes(id))); const out=[...j.order.slice(), ...baseOrder.filter(id=>!known.has(id))]; writeOrderFile(out); } }catch(e){ try{ writeOrderFile(baseOrder); }catch{} } }
 
 
-function loadOrderFile(env){ try { const raw = readFileSync(orderFile(),'utf8'); if (!raw || !raw.trim()){ ensureOrderFileHasCloudru(); return false; } const j = JSON.parse(raw); if (Array.isArray(j.order) && j.order.length) currentOrder(); if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); } return true; } catch { return false; } }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet},null,2),'utf8'); return true; } catch { return false; } }
+function loadOrderFile(env){
+  try {
+    const raw = readFileSync(orderFile(),'utf8');
+    if (!raw || !raw.trim()){ ensureOrderFileHasCloudru(); return false; }
+    const j = JSON.parse(raw);
+    routeSettings = Array.isArray(j.routes) && j.routes.length ? normalizeRouteSettings(j.routes) : defaultRouteSettings();
+    if (j.set && typeof j.set === 'object') for (const [id,v] of Object.entries(j.set)) { if (v !== '') applySlotValue(env, String(id), v); }
+    if (j.models && typeof j.models === 'object') for (const [id,model] of Object.entries(j.models)) {
+      if (typeof model === 'string' && model) { const me = modelEnv(id); if (me) { env[me] = model; modelOverrides[id] = model; } }
+    }
+    providerSettings = j.providers && typeof j.providers === 'object' && !Array.isArray(j.providers) ? j.providers : {};
+    for (const [id, p] of Object.entries(providerSettings)) applyStoredProvider(env, id, p);
+    return true;
+  } catch { return false; }
+}
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings},null,2),'utf8'); return true; } catch { return false; } }
 console.error('[cloudru-oauth] startup key present: ' + (!!process.env.CLOUDRU_KEY) + ' dot-split: ' + ((process.env.CLOUDRU_KEY || '').split('.').length === 2));
-loadOrderFile(process.env);
-ensureOrderFileHasCloudru();
 
 const profilesFile = () => process.env.CHAIN_PROFILES_FILE || 'chain-profiles.json';
 let profiles = {};
@@ -73,7 +122,7 @@ function loadProfilesFile(env){
   } catch {}
   return false;
 }
-function seedBuiltInAgents(){ if(Object.keys(profiles).length===0){ for(const k of Object.keys(BUILTIN_AGENTS)){ profiles[k]={order:BUILTIN_AGENTS[k].order.slice(),set:{}}; } try{ saveProfilesFile(); }catch{} } }
+function seedBuiltInAgents(){ if(Object.keys(profiles).length===0){ for(const k of Object.keys(BUILTIN_AGENTS)){ profiles[k]={order:BUILTIN_AGENTS[k].order.slice(),set:{}}; } } }
 function saveProfilesFile(){ try { writeFileSync(profilesFile(), JSON.stringify({profiles, active:activeProfile||null},null,2),'utf8'); return true; } catch { return false; } }
 function applyProfile(env, p, persist){
   let changed = false;
@@ -95,19 +144,82 @@ function sanitizeProfileName(n){ return profileNameRe.test(n) ? n : null; }
 export const keyEnv = id => ({
   groq:'GROQ_KEY_1 / GROQ_KEY_2', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
   gigachat:'GIGACHAT_KEY', cloudru:'CLOUDRU_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
-  opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'ENABLE_LLM7=1', kilo:'ENABLE_KILO=1'
+  opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'ENABLE_LLM7=1', kilo:'ENABLE_KILO=1',
+  custom1:'CUSTOM1_KEY', custom2:'CUSTOM2_KEY', custom3:'CUSTOM3_KEY'
 })[id] || '';
 const keyOneEnv = id => ({ groq:'GROQ_KEY_1', surplus:'SURPLUS_KEY', any:'ANYMODEL_KEY', gemini:'GEMINI_KEY',
   gigachat:'GIGACHAT_KEY', cloudru:'CLOUDRU_KEY', deepseek:'DEEPSEEK_KEY', openrouter:'OPENROUTER_KEY',
-  opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'LLM7_KEY', kilo:'KILO_KEY' })[id] || '';
+  opencode:'OPENCODE_KEY', zai:'ZAI_KEY', llm7:'LLM7_KEY', kilo:'KILO_KEY',
+  custom1:'CUSTOM1_KEY', custom2:'CUSTOM2_KEY', custom3:'CUSTOM3_KEY' })[id] || '';
 const urlEnv = id => ({ groq:'GROQ_URL', surplus:'SURPLUS_URL', any:'ANYMODEL_URL', gemini:'GEMINI_URL',
   gigachat:'GIGACHAT_URL', cloudru:'CLOUDRU_URL', deepseek:'DEEPSEEK_URL', openrouter:'OPENROUTER_URL',
-  opencode:'OPENCODE_URL', zai:'ZAI_URL', llm7:'LLM7_URL', kilo:'KILO_URL' })[id] || '';
+  opencode:'OPENCODE_URL', zai:'ZAI_URL', llm7:'LLM7_URL', kilo:'KILO_URL',
+  custom1:'CUSTOM1_URL', custom2:'CUSTOM2_URL', custom3:'CUSTOM3_URL' })[id] || '';
 const modelEnv = id => ({ groq:'GROQ_MODEL', surplus:'SURPLUS_MODEL', any:'ANYMODEL_MODEL', gemini:'GEMINI_MODEL',
   gigachat:'GIGACHAT_MODEL', cloudru:'CLOUDRU_MODEL', deepseek:'DEEPSEEK_MODEL', openrouter:'OPENROUTER_MODEL',
-  opencode:'OPENCODE_MODEL', zai:'ZAI_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL' })[id] || '';
+  opencode:'OPENCODE_MODEL', zai:'ZAI_MODEL', llm7:'LLM7_MODEL', kilo:'KILO_MODEL',
+  custom1:'CUSTOM1_MODEL', custom2:'CUSTOM2_MODEL', custom3:'CUSTOM3_MODEL' })[id] || '';
 const enableEnv = id => ({ llm7:'ENABLE_LLM7', kilo:'ENABLE_KILO' })[id] || '';
-const providerHint = id => ({ groq:'key; free-tier 10 rpm (gpt-oss-120b)', surplus:'key', any:'key; free models + router', gemini:'key; generous free-tier', gigachat:'key; works from RF (Sber Studio, freemium)', cloudru:'key; free GigaChat 700B tier, works from RF (cloud.ru)', deepseek:'key; prepaid, no free tier - low priority', openrouter:'key; :free variants, no credits needed', zai:'key / often no card; works from RF, GLM-Flash', opencode:'key (anon header bypass is dead - 400)', llm7:'no key (keyless free-tier)', kilo:'no key / flag, free-tier' })[id] || '';
+const providerHint = id => ({ groq:'key; free-tier 10 rpm (gpt-oss-120b)', surplus:'key', any:'key; free models + router', gemini:'key; generous free-tier', gigachat:'key; works from RF (Sber Studio, freemium)', cloudru:'key; free GigaChat 700B tier, works from RF (cloud.ru)', deepseek:'key; prepaid, no free tier - low priority', openrouter:'key; :free variants, no credits needed', zai:'key / often no card; works from RF, GLM-Flash', opencode:'key (anon header bypass is dead - 400)', llm7:'no key (keyless free-tier)', kilo:'no key / flag, free-tier', custom1:'base URL + key + model', custom2:'base URL + key + model', custom3:'base URL + key + model' })[id] || '';
+
+const isCustom = id => /^custom[123]$/.test(id);
+function validModel(model){ return typeof model === 'string' && model.length > 0 && model.length <= 200 && !/[\r\n|]/.test(model); }
+function applyStoredProvider(env, id, p){
+  if (!PROVIDER_IDS.includes(id) || !p || typeof p !== 'object') return;
+  const ke = keyOneEnv(id), ue = urlEnv(id), me = modelEnv(id), ef = enableEnv(id);
+  if (ke && typeof p.key === 'string' && p.key) { env[ke] = p.key; if (ef) env[ef] = '1'; }
+  if (ue && typeof p.url === 'string' && p.url) env[ue] = p.url;
+  if (me && validModel(p.model)) { env[me] = p.model; modelOverrides[id] = p.model; }
+  if (ef && p.enabled) env[ef] = '1';
+}
+function clearProvider(env, id){
+  if (!PROVIDER_IDS.includes(id)) return false;
+  for (const name of [keyOneEnv(id), urlEnv(id), modelEnv(id), enableEnv(id)]) if (name) delete env[name];
+  delete modelOverrides[id];
+  appliedSet[id] = '-';
+  delete providerSettings[id];
+  return true;
+}
+function patchProvider(env, id, patch){
+  if (!PROVIDER_IDS.includes(id) || !patch || typeof patch !== 'object') return false;
+  if (patch.clear === true) return clearProvider(env, id);
+  const p = providerSettings[id] && typeof providerSettings[id] === 'object' ? {...providerSettings[id]} : {};
+  const ke = keyOneEnv(id), ue = urlEnv(id), me = modelEnv(id), ef = enableEnv(id);
+  if ('name' in patch) {
+    const name = String(patch.name || '').trim();
+    if (name.length > 80 || /[\r\n]/.test(name)) return false;
+    if (name) p.name = name; else delete p.name;
+  }
+  if ('key' in patch) {
+    const key = String(patch.key || '').trim();
+    if (key.length > 4096 || /[\r\n]/.test(key)) return false;
+    if (key) {
+      if (ke) env[ke] = key;
+      p.key = key;
+      delete appliedSet[id];
+      if (ef) env[ef] = '1';
+    }
+  }
+  if ('url' in patch) {
+    const raw = String(patch.url || '').trim();
+    if (raw.length > 1000 || /[\r\n]/.test(raw)) return false;
+    const normalized = raw ? chatUrl(raw) : '';
+    if (raw && !normalized) return false;
+    if (ue) { if (normalized) env[ue] = normalized; else delete env[ue]; }
+    if (raw) p.url = raw; else delete p.url;
+  }
+  if ('model' in patch) {
+    const model = String(patch.model || '').trim();
+    if (model && !validModel(model)) return false;
+    if (me) { if (model) env[me] = model; else delete env[me]; }
+    if (model) { modelOverrides[id] = model; p.model = model; }
+    else { delete modelOverrides[id]; delete p.model; }
+  }
+  if (patch.enable === true && ef) { env[ef] = '1'; p.enabled = true; }
+  if (patch.disable === true && ef) { delete env[ef]; delete p.enabled; }
+  providerSettings[id] = p;
+  return true;
+}
 
 function applySlotValue(env, id, value){
   if (!id || !PROVIDER_IDS.includes(id)) return false;
@@ -127,7 +239,7 @@ function applySlotValue(env, id, value){
   const ke = keyOneEnv(id), ue = urlEnv(id), me = modelEnv(id), ef = enableEnv(id);
   if (ke) { if (key) env[ke] = key; else delete env[ke]; }
   if (ue) { if (u) env[ue] = u; else delete env[ue]; }
-  if (me && (md || clear)) { if (md) env[me] = md; else delete env[me]; }
+  if (me && (md || clear)) { if (md) { env[me] = md; modelOverrides[id] = md; } else { delete env[me]; delete modelOverrides[id]; } }
   if (ef && key) env[ef] = '1';
   appliedSet[id] = clear ? '' : t;
   return true;
@@ -142,9 +254,29 @@ const fail = (res, code, message) => json(res, code, {error:{message}});
 function mk(n,u,model,key,hdr){ return {name:n,url:u,key:key||undefined,model,hdr:hdr||undefined}; }
 const k1 = v => v ? [v] : [];
 
+function chatUrl(raw){
+  let u = String(raw || '').trim();
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  try {
+    const url = new URL(u);
+    if (/\/chat\/completions\/?$/i.test(url.pathname)) return url.href;
+    url.pathname = url.pathname.replace(/\/+$/, '') + (url.pathname.includes('/v1') ? '' : '/v1') + '/chat/completions';
+    return url.href;
+  } catch { return ''; }
+}
+function modelsUrl(raw){
+  const chat = chatUrl(raw);
+  if (!chat) return '';
+  return chat.replace(/\/chat\/completions\/?$/i, '/models');
+}
+
 function slotsOf(env){
   const u = (id, def) => env[urlEnv(id)] || def;
   return {
+    custom1:  { n:'Свой OpenAI-совместимый 1', u:chatUrl(u('custom1','')), keys:k1(env.CUSTOM1_KEY), ann:!!chatUrl(u('custom1','')) },
+    custom2:  { n:'Свой OpenAI-совместимый 2', u:chatUrl(u('custom2','')), keys:k1(env.CUSTOM2_KEY), ann:!!chatUrl(u('custom2','')) },
+    custom3:  { n:'Свой OpenAI-совместимый 3', u:chatUrl(u('custom3','')), keys:k1(env.CUSTOM3_KEY), ann:!!chatUrl(u('custom3','')) },
     groq:     { n:'Groq',      u:u('groq','https://api.groq.com/openai/v1/chat/completions'),
       keys:[...new Set([env.GROQ_KEY_1,env.GROQ_KEY_2].filter(Boolean))] },
     surplus:  { n:'Surplus',   u:u('surplus','https://api.surplusintelligence.ai/v1/chat/completions'),
@@ -155,7 +287,7 @@ function slotsOf(env){
       keys:k1(env.GEMINI_KEY) },
     gigachat: { n:'GigaChat',  u:u('gigachat','https://gigachat.devices.sberbank.ru/api/v1/chat/completions'),
       keys:k1(env.GIGACHAT_KEY) },
-    cloudru:  { n:'Cloud.ru',  u:u('cloudru','https://foundation-models.api.cloud.ru/v1'),
+    cloudru:  { n:'Cloud.ru',  u:chatUrl(u('cloudru','https://foundation-models.api.cloud.ru/v1')),
       keys:k1(env.CLOUDRU_KEY) },
     deepseek: { n:'DeepSeek',  u:u('deepseek','https://api.deepseek.com/chat/completions'),
       keys:k1(env.DEEPSEEK_KEY) },
@@ -191,6 +323,9 @@ function modelOf(env,id){
   if (id==='llm7')    return env.LLM7_MODEL || 'default';
   if (id==='kilo')    return env.KILO_MODEL || 'kilo-auto/free';
   if (id==='opencode')return env.OPENCODE_MODEL || 'gpt-4o';
+  if (id==='custom1') return env.CUSTOM1_MODEL || 'default';
+  if (id==='custom2') return env.CUSTOM2_MODEL || 'default';
+  if (id==='custom3') return env.CUSTOM3_MODEL || 'default';
   return 'default';
 }
 
@@ -198,7 +333,7 @@ function chainOf(env){
   const ones = slotsOf(env);
   return currentOrder().flatMap(id => {
     const s = ones[id];
-    if (!s) return [];
+    if (!s || !s.u) return [];
     if (s.keys.length) return s.keys.map(k => mk(s.n,s.u,modelOf(env,id),k,s.hdr));
     if (s.ann) return [mk(s.n,s.u,modelOf(env,id),undefined,s.hdr)];
     return [];
@@ -261,14 +396,19 @@ function snapshotOf(env){
   return {
     providers: PROVIDER_IDS.map(id => {
       const s = ones[id] || { n:id, u:'', keys:[], ann:false };
+      const stored = providerSettings[id] && typeof providerSettings[id] === 'object' ? providerSettings[id] : {};
+      const customUrl = isCustom(id) && typeof stored.url === 'string' ? stored.url : '';
+      const customName = isCustom(id) && typeof stored.name === 'string' && stored.name.trim() ? stored.name.trim() : '';
       return {
-        id, name:s.n, env:keyEnv(id), url:s.u,
+        id, name:customName || s.n, env:keyEnv(id), url:customUrl || s.u,
+        custom: isCustom(id),
         model: modelOf(env,id),
         hasKey:s.keys.length>0, anonymous:s.ann,
-        active: s.keys.length>0 || s.ann,
+        active: isCustom(id) ? !!s.u : (s.keys.length>0 || s.ann),
         hint: providerHint(id)
       };
     }),
+    routes: routeConfig(),
     chain: chainOf(env).map(t => ({ name:t.name, model:t.model, hasKey:!!t.key })),
     order: currentOrder().slice(),
     flags: { llm7: (env.ENABLE_LLM7==='1'), kilo: (env.ENABLE_KILO==='1') },
@@ -278,7 +418,46 @@ function snapshotOf(env){
   };
 }
 
+async function fetchModels(env, id, request){
+  const s = slotsOf(env)[id];
+  if (!s) return {models:[], error:'Неизвестный провайдер.'};
+  const url = modelsUrl(s.u);
+  if (!url) return {models:[], error:'Сначала укажи адрес и сохрани.'};
+  const headers = {accept:'application/json'};
+  const key = Array.isArray(s.keys) && s.keys.length ? s.keys[0] : '';
+  if (key) headers.authorization = 'Bearer ' + key;
+  if (s.hdr) Object.assign(headers, s.hdr);
+  let response;
+  try {
+    response = await request(url, {headers, redirect:'error', signal:AbortSignal.timeout(20000)});
+  } catch {
+    return {models:[], error:'Провайдер не ответил. Введи модель вручную.'};
+  }
+  if (!response || !response.ok) return {models:[], error:'Провайдер не отдал модели (HTTP ' + (response ? response.status : 'error') + '). Введи модель вручную.'};
+  let data;
+  try {
+    const text = await response.text();
+    if (text.length > 4 * 1024 * 1024) return {models:[], error:'Слишком длинный список. Введи модель вручную.'};
+    data = JSON.parse(text);
+  } catch {
+    return {models:[], error:'Не удалось прочитать список. Введи модель вручную.'};
+  }
+  const raw = Array.isArray(data) ? data : (Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []));
+  const seen = new Set(), models = [];
+  for (const item of raw) {
+    let id = typeof item === 'string' ? item : (item && (item.id || item.name || item.model));
+    if (typeof id !== 'string') continue;
+    id = id.trim().replace(/^models\//, '');
+    if (!id || id.length > 200 || /[\r\n]/.test(id) || seen.has(id)) continue;
+    seen.add(id); models.push(id);
+    if (models.length >= 1000) break;
+  }
+  if (!models.length) return {models:[], error:'Список пуст. Введи модель вручную.'};
+  return {models};
+}
+
 function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
+function scriptJson(value){ return JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'); }
 
 let RESOLVED_UI = null;
 function walkUiNear(root, depth){ if (!root || typeof readdirSync !== 'function') return null;
@@ -303,160 +482,164 @@ function readUiHtml(){
   if (!p) return null;
   try { return readFileSync(p, 'utf8'); } catch(e){ RESOLVED_UI = null; const p2 = resolveUiPath(); if (p2) { try { return readFileSync(p2,'utf8'); } catch(e2){ console.error('[ui] read fail2', p2, e2.message); return null; } } console.error('[ui] read fail', p, e.message); return null; }
 }
-const EMBEDDED_UI = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Agent7XP - provider setup (3 panes)</title>
+const EMBEDDED_UI = `<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent7XP — три окна</title>
 <style>
-:root{--ink:#17212b;--paper:#f4f1e8;--card:#ffffff;--line:#e0d9cc;--line2:#d6cfc0;--muted:#5f6d7b;--active:#1f6b4a;--active-bg:#e6f3ea;--skip:#a3332a;--skip-bg:#f9e8e5;--accent:#c03716;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-*{box-sizing:border-box}
-body{background:var(--paper);color:var(--ink);font-family:"Segoe UI","Helvetica Neue",Arial,sans-serif;font-size:clamp(14px,1.05vw,16px);line-height:1.5;margin:0;padding:clamp(12px,2vw,26px);-webkit-font-smoothing:antialiased}
-.eyebrow{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);margin-bottom:8px}
-h1{font-size:clamp(22px,2.9vw,34px);line-height:1.14;letter-spacing:-.025em;margin:0 0 8px;max-width:64ch;text-wrap:balance}
-.lede{max-width:68ch;color:var(--muted);font-size:clamp(13.5px,1.1vw,15px);margin:0 0 18px}
-.muted{color:var(--muted);font-size:12.5px}
-.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start;margin-top:4px}
-@media(max-width:1180px){.cols{grid-template-columns:1fr 1fr}}
-@media(max-width:760px){.cols{grid-template-columns:1fr}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:clamp(12px,1.5vw,18px)}
-.card h2{font-size:13px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
-.row.center{align-items:center}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-label{font-size:12px;color:var(--muted)}
-select,input,button{font:inherit}
-select,input{padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);width:100%}
-button{padding:7px 12px;border:0;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer;transition:transform .06s ease;font-weight:600;white-space:nowrap}
-button:active{transform:scale(.97)}
-button.ghost{background:var(--line2);color:var(--ink)}
-button.ink{background:var(--ink)}
-.envs{font-size:11px;color:var(--muted);margin:3px 0 4px}
-code{font-family:var(--mono);font-size:10.5px;background:var(--line2);padding:1px 5px;border-radius:5px}
-.grp{margin:8px 0}
-.chip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:12px;cursor:pointer;margin:2px}
-.chip b{font-size:11px;color:var(--accent)}
-.agent{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border:1px solid var(--active);border-radius:999px;background:var(--active-bg);font-size:12px;cursor:pointer;margin:2px;color:var(--active);font-weight:600}
-.agent b{font-size:11px}
-#pal{display:grid;gap:6px;margin-top:8px}
-.slot{display:flex;align-items:center;gap:7px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:13px}
-.slot .nm{flex:1 1 auto;min-width:0}
-.slot .nm b{font-size:13px}
-.slot .nm small{color:var(--muted);font-size:11px}
-.slot .hint{flex:1 1 auto;min-width:140px;color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.slot .env{flex:0 0 auto;min-width:96px}
-.slot button{flex:0 0 auto;padding:3px 8px;font-size:11.5px;border-radius:7px}
-.slot.off{opacity:.5}
-#order{font-family:var(--mono);font-size:12.5px;letter-spacing:.02em;padding:8px 10px;width:100%;min-height:42px}
-#chain{display:grid;gap:6px;margin-top:8px;border:1px dashed var(--line2);border-radius:10px;padding:10px}
-.li{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;background:var(--card);font-size:13px}
-.li .idx{flex:0 0 auto;color:var(--muted);font-family:var(--mono);font-variant-numeric:tabular-nums}
-.li .nm{flex:1 1 auto}
-.li .st{flex:0 0 auto;font-size:11.5px;color:var(--muted)}
-.badge{display:inline-block;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;margin-left:6px}
-.badge.on{background:var(--active-bg);color:var(--active);border:1px solid var(--active)}
-.badge.off{background:var(--skip-bg);color:var(--skip);border:1px solid var(--skip)}
-#ok{margin-top:8px;font-size:12.5px;color:var(--muted)}
-.hintrow{font-size:11.5px;color:var(--muted);margin:4px 0 2px}
-#qlist{margin-top:10px}
-</style></head><body>
-<div class="eyebrow">Шлюз провайдеров — одна очередь, три окна</div>
-<h1>Agent7XP: ключи, очередь, живая цепочка</h1>
-<p class="lede">"Быстро/Обычно/Глубоко" — одна цепочка. <b>Агент</b> = сохранённый профиль: свои ключи и своя очередь; один клик — и это рабочая конфигурация. <b>Окно 1</b> — агенты и ключи. <b>Окно 2</b> — точный порядок перебора. <b>Окно 3</b> — что реально пойдёт после гейта ключ/флаг. Нет ключа/флага — маршрут пропускается, попытка не сгорает. Страница помнит настройку (localStorage), живая цепочка обновляется каждые 10 с.</p>
-<div class="cols">
-<div class="card">
-<h2>1 — Агенты и ключи</h2>
-<div class="grp">
-<span class="muted" style="margin-right:auto">агенты в один клик:</span>
-<button class="agent" data-agent="fast"><b>быстро</b> Groq+Gemini+Cloud.ru</button>
-<button class="agent" data-agent="free"><b>ru-free</b> Cloud.ru+GigaChat+LLM7+Kilo (работает из РФ)</button>
-<button class="agent" data-agent="deep"><b>глубоко</b> Gemini+AnyModel+OpenRouter первыми (качество)</button>
-</div>
-<div class="grp">
-<div class="chip" data-preset="fast"><b>Быстро</b> groq+gemini+cloudru</div>
-<div class="chip" data-preset="free"><b>RU-free</b> cloudru+gigachat+llm7+kilo</div>
-<div class="chip" data-preset="paid"><b>Платно</b> gemini+anymodel+openrouter+surplus</div>
-<div class="chip" data-preset="all"><b>Всё</b> рекомендуемый порядок</div>
-</div>
-<div class="row center"><span class="muted" style="margin-right:auto">профиль агента</span><span class="muted" id="pstat">нет загруженного агента — правки идут в рабочую конфигурацию.</span></div>
-<div class="row"><input id="pname" placeholder="имя нового агента (agent-1)"><button id="psave">сохранить как агента</button><button id="puse" class="ghost">загрузить агента</button></div>
-<div class="row"><select id="psel" style="max-width:240px"></select><span class="muted" id="pcount"></span></div>
-<div class="grp">
-<div class="row"><select id="pid"></select><input id="slot" placeholder="key|url[|model]  -  '-' clears the slot"></div>
-<div class="row"><button id="addall">добавить всех активных providers</button><button id="clearq" class="ghost">очистить очередь</button></div>
-</div>
-<div class="grp">
-<label><input type="checkbox" id="flg-llm7" style="width:auto"> enable LLM7 anonymous fallback</label>
-<label style="margin-left:10px"><input type="checkbox" id="flg-kilo" style="width:auto"> enable Kilo anonymous fallback</label>
-</div>
-<p class="hintrow">Слот без ключа или флага просто пропускается — попытка не сгорает. Ключи хранятся по агентам (профиль); очередь — своя у каждого агента.</p>
-<div id="pal"></div>
-</div>
-<div class="card">
-<h2>2 — Очередь (в этом порядке)</h2>
-<div class="row"><input id="order" placeholder="groq,cloudru,llm7 ..."></div>
-<div class="row center">
-<button id="apply">применить очередь</button>
-<button id="preset" class="ink">заполнить рекомендуемое</button>
-<button id="copylive" class="ghost">скопировать из live</button>
-<span class="muted" id="applied" style="margin-left:auto"></span>
-</div>
-<div class="row grid2"><button id="topgemini" class="ghost">gemini первым</button><button id="topcloudru" class="ghost">cloud.ru первым</button><button id="topgroq" class="ghost">groq первым</button></div>
-<div class="grp"><div class="hintrow">Пиши id через запятую или жми чипы/кнопки агентов. Неизвестные отбрасываются; недостающие базовые id дописываются при применении.</div></div>
-<div id="qlist"></div>
-</div>
-<div class="card">
-<h2>3 — Что реально пойдёт</h2>
-<div class="row center" style="gap:14px"><span class="muted" id="pollstat">автообновление каждые 10 с</span><button id="toggpoll" class="ghost">pause</button></div>
-<div class="hintrow">Что реально уйдёт на следующий запрос после гейта ключ/флаг. «has key» — маршрут идёт; «skip» — нет ключа/флага.</div>
-<div id="chain"></div>
-<div id="ok"></div>
-</div>
-</div>
+:root{--ink:#17212b;--paper:#f4f1e8;--line:#ddd6c8;--muted:#66717c;--accent:#b83918;--green:#1f6b4a}
+*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--paper);color:var(--ink);font:15px/1.45 "Segoe UI",Arial,sans-serif}
+main{max-width:1080px;margin:auto}h1{font-size:25px;margin:0 0 6px}.sub{color:var(--muted);margin:0 0 16px;font-size:13px}
+#now{margin-bottom:16px;font-size:14px}.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px}.card h2{font-size:16px;margin:0 0 4px}
+.status{font-size:12px;color:var(--muted);min-height:18px;margin-bottom:8px}.status.ok{color:var(--green)}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}select,input{width:100%;padding:9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);font:inherit;font-size:14px}
+.modelrow{display:flex;gap:6px}.modelrow input{min-width:0}.modelrow button{flex:0 0 auto;padding:8px 10px}
+.actions{display:flex;gap:7px;margin-top:14px;flex-wrap:wrap}button{border:0;border-radius:8px;padding:9px 11px;background:var(--accent);color:#fff;font:600 13px inherit;cursor:pointer}button.ghost{background:#e8e2d7;color:var(--ink)}
+#msg{min-height:20px;margin-top:14px;font-size:13px;color:var(--muted)}
+.add{margin-top:16px;padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:12px;display:none;gap:8px;align-items:end;flex-wrap:wrap}.add label{margin:0}.add>div{min-width:150px;flex:1}
+@media(max-width:850px){.cols{grid-template-columns:1fr}body{padding:14px}}
+</style></head><body><main>
+<h1>Три окна</h1>
+<p class="sub">В каждом окне выбери своего провайдера. Порядок сверху — порядок переключения.</p>
+<div id="now"></div>
+<div class="cols" id="cards"></div>
+<div class="add" id="add"><div><label>Провайдер</label><select id="addProvider"></select></div><div><label>Ключ</label><input id="addKey" type="password" autocomplete="off" placeholder="вставь ключ"></div><div class="actions" style="margin-top:0"><button id="addSave">Добавить ключ</button><button class="ghost" id="addCancel">Отмена</button></div></div>
+<div class="actions"><button class="ghost" id="addOpen">Добавить ключ</button></div>
+<div id="msg"></div>
+</main>
 <script>
-const q = window.location.search || '?token=';
-const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-let order = __ORDER__;
-window.__providers = __PROV__;
-window.__chain = __CHAIN__;
-window.__flags = __FLAGS__;
-window.__profiles = __PROF__;
-let pollPaused = false;
+const PROVIDERS = __PROV__;
+let ROUTES = __ROUTES__;
+const NAMES = {geo:'По странам', agent7xp:'Agent7XP', tfg:'Tokens for Good'};
+const CONNECTABLE = ['groq','surplus','any','gemini','cloudru','llm7','kilo'];
+const byId = id => PROVIDERS.find(p => p.id === id) || {id,name:id,url:'',model:'',active:false,custom:false};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const token = new URLSearchParams(location.search).get('token') || '';
+const api = path => path + (token ? (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token) : '');
+const modelsByProvider = {};
 
-const store = { load(){ try{ return JSON.parse(localStorage.getItem('agent7xp_ui')||'null')||{}; }catch{} return {}; }, save(o){ try{ localStorage.setItem('agent7xp_ui', JSON.stringify(o)); }catch{} } };
-
-const PRESETS = { fast:{o:['groq','gemini','cloudru','gigachat'],d:'быстрые ответы — Groq первым, затем Gemini/Cloud.ru'}, free:{o:['cloudru','gigachat','llm7','kilo'],d:'работает из РФ без зарубежных ключей: Cloud.ru, GigaChat, LLM7, Kilo'}, deep:{o:['gemini','any','openrouter','surplus'],d:'качество сначала: Gemini, AnyModel, OpenRouter, Surplus'}, paid:{o:['gemini','any','openrouter','surplus','deepseek','zai'],d:'платные ключи с лимитом: Gemini/Any/OpenRouter/Surplus + DeepSeek/Z AI'}, all:{o:['gemini','groq','cloudru','gigachat','anymodel','openrouter','surplus','deepseek','opencode','llm7','kilo'],d:'рекомендуемый дефолт — весь базовый порядок'} };
-
-function renderPal(){ const pal=document.getElementById('pal'); if(!pal||!window.__providers)return; pal.innerHTML=(window.__providers||[]).map(p=>{ const st=p.active?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>'; const queued=order.includes(p.id)?' queued':''; return '<div class="slot'+queued+'" data-id="'+esc(p.id)+'"><span class="nm"><b>'+esc(p.name)+'</b> <small>'+esc(p.model||'?')+'</small> '+st+'</span><span class="hint" title="'+esc(p.hint||'')+'">'+esc(p.hint||'')+'</span><span class="env"><code>'+esc(p.env)+'</code></span><button type="button" data-add="'+esc(p.id)+'">queue</button></div>'; }).join(''); }
-function renderQlist(){ const el=document.getElementById('qlist'); if(!el)return; if(!order.length){el.innerHTML='<div class="muted">очередь пуста — введи id или используй чип агента.</div>';return;} el.innerHTML=order.map((id,i)=>{const p=(window.__providers||[]).find(x=>x.id===id); const nm=p?p.name:id; const mk=p&&p.active?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>'; return '<div class="li"><span class="idx">'+(i+1)+'.</span><span class="nm"><b>'+esc(nm)+'</b> '+mk+'</span><span class="st"><button data-mv="up:'+i+'" class="ghost">up</button><button data-mv="dn:'+i+'" class="ghost">down</button><button data-mv="rm:'+i+'" class="ghost">x</button></span></div>'; }).join(''); }
-function pushOrder(id){ if(!order.includes(id))order.push(id); renderPal(); renderQlist(); }
-function applyOrderStr(v){ if(!v||!v.trim())return; order=(v||'order').split(/[,\\s]+/).filter(Boolean); }
-
-async function setAgent(name, ids){ order=ids.slice(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); const ok=document.getElementById('ok'); const post=async body=>{ const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); return r.ok; }; const a=await post({profile:name}); const b=await post({use:name}); ok.textContent=(a&&b)?('Агент готов: '+name+' - keys restored, queue is this agent order'):'Ошибка создания/загрузки агента'; if(a&&b){ try{ const j=await(await fetch('/config.json'+q)).json(); window.__profiles=j.profiles||window.__profiles; psync(); store.save({order, flags:flagsToJSON()}); }catch{} } renderPal(); renderQlist(); }
-
-document.addEventListener('click', e => {
-  const add=e.target.closest('button[data-add]'); if(add){ pushOrder(add.dataset.add); const c=document.getElementById('order'); if(c)c.value=order.join(', '); }
-  const ag=e.target.closest('button[data-agent]'); if(ag){ setAgent(ag.dataset.agent, (PRESETS[ag.dataset.agent]&&PRESETS[ag.dataset.agent].o)||[]); }
-  const mv=e.target.closest('button[data-mv]'); if(mv){ const [act,i]=mv.dataset.mv.split(':'); const n=+i; if(act==='up'&&n>0){ const t=order[n]; order[n]=order[n-1]; order[n-1]=t; } else if(act==='dn'&&n<order.length-1){ const t=order[n]; order[n]=order[n+1]; order[n+1]=t; } else if(act==='rm'){ order.splice(n,1); } const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderQlist(); }
+function note(text, bad){ const m=document.getElementById('msg'); m.textContent=text; m.style.color=bad?'#a3332a':''; }
+function visibleProviders(){ return PROVIDERS.filter(p => p.custom || p.active || ROUTES.some(r => r.provider === p.id)); }
+function providerOptions(selected){
+  const list = visibleProviders();
+  if (!list.some(p => p.id === selected)) list.unshift(byId(selected));
+  return list.map(p => '<option value="'+esc(p.id)+'"'+(p.id===selected?' selected':'')+'>'+esc(p.name)+(p.active?'':' — не подключён')+'</option>').join('');
+}
+function routeLabel(r,i){ return (i+1)+'. '+esc(NAMES[r.id] || r.id)+' — '+esc(byId(r.provider).name); }
+function render(){
+  document.getElementById('now').innerHTML = '<b>Порядок:</b> ' + ROUTES.map(routeLabel).join(' → ');
+  document.getElementById('cards').innerHTML = ROUTES.map((r,i) => {
+    const p = byId(r.provider);
+    const status = p.active ? (p.hasKey ? 'ключ сохранён' : 'подключён без ключа') : 'не подключён';
+    const custom = p.custom;
+    return '<section class="card"><h2>'+esc(NAMES[r.id] || r.id)+'</h2><div class="status '+(p.active?'ok':'')+'">'+esc(status)+'</div>'+
+      '<label>Провайдер</label><select data-provider="'+i+'">'+providerOptions(r.provider)+'</select>'+
+      (custom ? '<label>Название</label><input data-name="'+i+'" value="'+esc(p.name)+'" placeholder="Мой провайдер">'+
+        '<label>Base URL</label><input data-url="'+i+'" value="'+esc(p.url||'')+'" placeholder="https://host/v1">' : '')+
+      '<label>Ключ</label><input data-key="'+i+'" type="password" autocomplete="off" placeholder="'+(p.hasKey?'оставь пустым, чтобы не менять':'вставь ключ')+'">'+
+      '<label>Модель</label><div class="modelrow"><input data-model="'+i+'" list="models-'+i+'" value="'+esc(p.model||'')+'" placeholder="выбери или введи"><button class="ghost" data-models="'+i+'" title="Обновить список">↻</button></div>'+
+      '<datalist id="models-'+i+'"></datalist>'+
+      '<div class="actions"><button data-save="'+i+'">Сохранить</button><button class="ghost" data-first="'+i+'"'+(i===0?' disabled':'')+'>Первым</button></div></section>';
+  }).join('');
+  const rest = PROVIDERS.filter(p => !p.custom && !p.active && CONNECTABLE.includes(p.id));
+  document.getElementById('addProvider').innerHTML = rest.map(p => '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join('');
+  document.getElementById('addOpen').style.display = rest.length ? '' : 'none';
+  for (let i=0;i<ROUTES.length;i++) renderModelOptions(i);
+}
+function renderModelOptions(i){
+  const p = byId(ROUTES[i].provider);
+  const list = modelsByProvider[p.id] || [];
+  const dl = document.getElementById('models-'+i);
+  if (dl) dl.innerHTML = list.map(m => '<option value="'+esc(m)+'"></option>').join('');
+}
+async function post(body){ const r = await fetch(api('/config'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); const j = await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error?.message || ('HTTP '+r.status)); return j; }
+async function refresh(){
+  try {
+    const j = await (await fetch(api('/config.json'))).json();
+    if (Array.isArray(j.providers)) for (const p of j.providers) { const old = byId(p.id); Object.assign(old,p); }
+    if (Array.isArray(j.routes) && j.routes.length) ROUTES = j.routes;
+  } catch {}
+  render();
+  for (let i=0;i<ROUTES.length;i++) loadModels(i, true);
+}
+async function loadModels(i, quiet){
+  const id = ROUTES[i].provider;
+  const p = byId(id);
+  if (!p.active) return;
+  try {
+    const r = await fetch(api('/config/models?provider='+encodeURIComponent(id)));
+    const j = await r.json();
+    if (j.models && j.models.length) { modelsByProvider[id] = j.models; renderModelOptions(i); }
+    else if (!quiet) note(j.error || 'Список моделей пуст, введи модель вручную.', true);
+  } catch { if (!quiet) note('Не удалось загрузить модели. Введи модель вручную.', true); }
+}
+function readCard(i){
+  const p = byId(ROUTES[i].provider);
+  const provider = document.querySelector('[data-provider="'+i+'"]').value;
+  const key = document.querySelector('[data-key="'+i+'"]').value.trim();
+  const model = document.querySelector('[data-model="'+i+'"]').value.trim();
+  const patch = {};
+  if (key) patch.key = key;
+  if (model) patch.model = model;
+  if (p.custom) {
+    const name = document.querySelector('[data-name="'+i+'"]')?.value.trim();
+    const url = document.querySelector('[data-url="'+i+'"]')?.value.trim();
+    if (provider === ROUTES[i].provider) {
+      if (name) patch.name = name;
+      if (url) patch.url = url;
+    }
+  }
+  return {provider, patch, model};
+}
+document.addEventListener('change', async e => {
+  const sel = e.target.closest('[data-provider]');
+  if (!sel) return;
+  const i = +sel.dataset.provider;
+  ROUTES[i].provider = sel.value;
+  render();
+  await post({routes:ROUTES.map(r => ({id:r.id, provider:r.provider}))});
+  await refresh();
+  loadModels(i, true);
 });
-document.getElementById('apply').onclick=async()=>{ const v=document.getElementById('order').value; if(!v||!v.trim())return; applyOrderStr(v); const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({order:v})}); const ok=document.getElementById('ok'); ok.textContent=r.ok?('Применено: '+v):('Error '+r.status); if(r.ok){ store.save({order, flags:flagsToJSON()}); await refresh(); } renderQlist(); };
-document.getElementById('preset').onclick=()=>{ order=PRESETS.all.slice(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderPal(); renderQlist(); };
-['topgemini','topgroq','topcloudru'].forEach(id=>{ const el=document.getElementById(id); if(el) el.onclick=()=>{ const top=id.replace('top',''); order=[top].concat(order.filter(x=>x!==top)); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderQlist(); }; });
-document.getElementById('copylive').onclick=async()=>{ let j={}; try{j=await(await fetch('/config.json'+q)).json();}catch{} if(Array.isArray(j.chain)&&j.chain.length){ const ids=(j.chain||[]).map(t=>{ const p=(window.__providers||[]).find(x=>x.name===t.name); return (p&&t.hasKey)?p.id:''; }).filter(Boolean); order=ids; const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderQlist(); } };
-document.getElementById('addall').onclick=()=>{ (window.__providers||[]).forEach(p=>{ if(p.active&&!order.includes(p.id))order.push(p.id); }); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderPal(); renderQlist(); };
-document.getElementById('clearq').onclick=()=>{ order=[]; const c=document.getElementById('order'); if(c)c.value=''; renderQlist(); };
-document.getElementById('order').addEventListener('input',e=>{ applyOrderStr(e.target.value); renderQlist(); });
-['fast','free','paid','all'].forEach(k=>{ const ids=(PRESETS[k]&&PRESETS[k].o)||[]; const el=document.querySelector('.chip[data-preset="'+k+'"]'); if(el) el.onclick=()=>{ const ok3=document.getElementById('ok'); if(ok3&&PRESETS[k]&&PRESETS[k].d)ok3.textContent='Агент «'+k+'»: '+PRESETS[k].d; order=ids.slice(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); renderPal(); renderQlist(); }; });
-async function flagsToJSON(){ return {llm7:document.getElementById('flg-llm7').checked?'1':'0', kilo:document.getElementById('flg-kilo').checked?'1':'0'}; }
-async function toggleFlag(id,on){ const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({set:{[id]:on?'1':'0'}})}); if(r.ok){ store.save({order, flags:flagsToJSON()}); await refresh(); } else document.getElementById('ok').textContent='Error '+r.status; }
-document.getElementById('flg-llm7').onchange=e=>toggleFlag('llm7',e.target.checked);
-document.getElementById('flg-kilo').onchange=e=>toggleFlag('kilo',e.target.checked);
-function syncFlags(){ const f=window.__flags||{}; document.getElementById('flg-llm7').checked=f.llm7===true||f.llm7==='1'; document.getElementById('flg-kilo').checked=f.kilo===true||f.kilo==='1'; }
-function psync(){ const p=window.__profiles||{names:[],active:null}; const sel=document.getElementById('psel'); if(sel){ sel.innerHTML=['<option value="">— агент —</option>'].concat((p.names||[]).map(n=>'<option value="'+esc(n)+'">'+esc(n)+(n===p.active?' (active)':'')+'</option>')).join(''); sel.value=p.active||''; } document.getElementById('pcount').textContent=(p.names||[]).length? ((p.names||[]).length+' saved') : ''; const pdesc=(PRESETS[p.active]&&PRESETS[p.active].d)||''; document.getElementById('pstat').textContent=p.active?('активный агент: '+p.active+(pdesc?' — '+pdesc:'')):'нет загруженного агента — правки идут в рабочую конфигурацию.'; }
-document.getElementById('psave').onclick=async()=>{ const n=document.getElementById('pname').value.trim(); const ok=document.getElementById('ok'); if(!n){ok.textContent='Дай агенту имя.';return;} const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({profile:n})}); ok.textContent=r.ok?('Агент сохранён: '+n):('Error '+r.status); if(r.ok){ document.getElementById('pname').value=''; try{ const j=await(await fetch('/config.json'+q)).json(); window.__profiles=j.profiles||window.__profiles; }catch{} psync(); store.save({order, flags:flagsToJSON()}); } };
-document.getElementById('puse').onclick=async()=>{ const n=document.getElementById('psel').value; const ok=document.getElementById('ok'); if(!n){ok.textContent='Сначала выбери агента.';return;} const r=await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({use:n})}); ok.textContent=r.ok?('Загружен агент: '+n):('Error '+r.status); if(r.ok)await refresh(); };
-async function refresh(){ let j={}; try{j=await(await fetch('/config.json'+q)).json();}catch{} if(Array.isArray(j.order))order=j.order; const c=document.getElementById('order'); if(c&&c!==document.activeElement)c.value=order.join(', '); if(j.providers)window.__providers=j.providers; if(j.chain){ const cc=document.getElementById('chain'); if(cc)cc.innerHTML=(j.chain).map(t=>'<div class="li"><span class="idx">'+(j.chain.indexOf(t)+1)+'.</span><span class="nm"><b>'+esc(t.name)+'</b> <small>'+(t.model||'')+'</small></span><span class="st">'+(t.hasKey?'<span class="badge on">has key</span>':'<span class="badge off">skip</span>')+'</span></div>').join(''); }
- if(j.flags)window.__flags=j.flags; syncFlags(); if(j.profiles)window.__profiles=j.profiles; psync(); renderPal(); renderQlist(); }
-document.getElementById('toggpoll').onclick=()=>{ pollPaused=!pollPaused; document.getElementById('pollstat').textContent=pollPaused?'пауза — клик, чтобы продолжить':'автообновление каждые 10 с'; document.getElementById('toggpoll').textContent=pollPaused?'resume':'pause'; };
-setInterval(()=>{ if(!pollPaused)refresh(); }, 10000);
-document.addEventListener('DOMContentLoaded',()=>{ const m=store.load(); if(m&&m.order&&m.order.length)order=m.order; if(m&&m.flags){ document.getElementById('flg-llm7').checked=m.flags.llm7==='1'||m.flags.llm7===true; document.getElementById('flg-kilo').checked=m.flags.kilo==='1'||m.flags.kilo===true; } syncFlags(); psync(); renderPal(); renderQlist(); const c=document.getElementById('order'); if(c)c.value=order.join(', '); });
-</script></body></html>`;
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button'); if(!b) return;
+  try {
+    if (b.dataset.models !== undefined) { await loadModels(+b.dataset.models, false); return; }
+    if (b.dataset.first !== undefined) {
+      const i = +b.dataset.first;
+      ROUTES = [ROUTES[i], ...ROUTES.filter((_,j)=>j!==i)];
+      await post({routes:ROUTES.map(r => ({id:r.id,provider:r.provider}))});
+      note(NAMES[ROUTES[0].id]+' теперь первый.');
+      await refresh(); return;
+    }
+    if (b.dataset.save !== undefined) {
+      const i = +b.dataset.save;
+      const c = readCard(i);
+      await post({provider:{id:c.provider,patch:c.patch},routes:ROUTES.map((r,j) => ({id:r.id,provider:j===i?c.provider:r.provider}))});
+      ROUTES[i].provider = c.provider;
+      note('Сохранено.');
+      await refresh(); return;
+    }
+  } catch(err){ note('Не сохранилось: '+err.message, true); }
+});
+document.getElementById('addOpen').addEventListener('click', () => { document.getElementById('add').style.display='flex'; });
+document.getElementById('addCancel').addEventListener('click', () => { document.getElementById('add').style.display='none'; });
+document.getElementById('addSave').addEventListener('click', async () => {
+  const id = document.getElementById('addProvider').value;
+  const key = document.getElementById('addKey').value.trim();
+  if (!id || !key) { note('Выбери провайдера и вставь ключ.', true); return; }
+  try {
+    await post({provider:{id,patch:{key}}});
+    document.getElementById('addKey').value='';
+    document.getElementById('add').style.display='none';
+    note('Ключ сохранён.');
+    await refresh();
+  } catch(err){ note('Не сохранилось: '+err.message, true); }
+});
+render();
+for (let i=0;i<ROUTES.length;i++) loadModels(i, true);
+</script></body></html>
+`;
 function fallbackHtml(){ return EMBEDDED_UI; }
 
 function tokenOk(req, clients){
@@ -469,14 +652,20 @@ function tokenOk(req, clients){
 }
 
 export function createGateway(env, request = fetch) {
-  if (!cloudruTokCache.started) { cloudruTokCache.started = true; refreshCloudruToken(env).catch(() => {}); setInterval(() => refreshCloudruToken(env).catch(() => {}), 15 * 60 * 1000); console.error('[cloudru-oauth] scheduler armed (15 min refresh)'); }
   const clients = new Map((env.AGENT_TOKENS || '').split(',').map(s=>s.trim())
     .filter(Boolean).map(token=>[`Bearer ${token}`, {start:0, count:0}]));
-  if (!clients.size && [...clients.keys()].some(s=>s.length < 32))
-    throw Error('Set AGENT_TOKENS: at least 32 characters per client token');
+  if (env === process.env) { loadOrderFile(env); ensureOrderFileHasCloudru(); }
+  else { routeSettings = []; providerSettings = {}; }
   if (!planFor(env,'agent-fast').length) throw Error('Configure at least one provider');
   const rpm = Number(env.RPM || 12);
   if (!Number.isSafeInteger(rpm) || rpm < 1) throw Error('Invalid RPM');
+  if (!cloudruTokCache.started) {
+    cloudruTokCache.started = true;
+    refreshCloudruToken(env).catch(() => {});
+    const timer = setInterval(() => refreshCloudruToken(env).catch(() => {}), 15 * 60 * 1000);
+    if (timer.unref) timer.unref();
+    console.error('[cloudru-oauth] scheduler armed (15 min refresh)');
+  }
   let active = 0;
   return createServer({requestTimeout:15000}, async (req,res) => {
     try {
@@ -486,9 +675,31 @@ export function createGateway(env, request = fetch) {
         if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
         return json(res,200,snapshotOf(env));
       }
+      if (url.pathname === '/config/models') {
+        if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
+        if (req.method !== 'GET') return fail(res,405,'Method not supported.');
+        const id = String(url.searchParams.get('provider') || '');
+        if (!PROVIDER_IDS.includes(id)) return json(res,200,{models:[],error:'Неизвестный провайдер.'});
+        return json(res,200,await fetchModels(env,id,request));
+      }
       if (url.pathname === '/config') {
         if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
-        if (req.method === 'GET') { try{ let html = readUiHtml() || fallbackHtml(); const sn = snapshotOf(env); html = html.replace('__Q__', '').replace('__PROV__', JSON.stringify(sn.providers)).replace('__CHAIN__', JSON.stringify(sn.chain)).replace('__FLAGS__', JSON.stringify(sn.flags)).replace('__PROF__', JSON.stringify({names: sn.profiles, active: sn.activeProfile})).replace('__ORDER__', JSON.stringify(sn.order)); res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(html); }catch(e){ console.error('[ui]', e.message); res.writeHead(500,{'content-type':'text/plain'}); return res.end('ui load error'); } }
+        if (req.method === 'GET') {
+          try {
+            let html = readUiHtml() || fallbackHtml();
+            const sn = snapshotOf(env);
+            html = html
+              .replace('__PROV__', () => scriptJson(sn.providers))
+              .replace('__ROUTES__', () => scriptJson(sn.routes))
+              .replace('__ORDER__', () => scriptJson(sn.order));
+            res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'});
+            return res.end(html);
+          } catch(e) {
+            console.error('[ui]', e.message);
+            res.writeHead(500,{'content-type':'text/plain'});
+            return res.end('ui load error');
+          }
+        }
         if (req.method === 'POST') {
           let body = '';
           for await (const c of req){ body += c.toString(); if (body.length>8192) break; }
@@ -525,15 +736,47 @@ export function createGateway(env, request = fetch) {
               return res.end(JSON.stringify({ok:true,use:name,order:currentOrder().slice()}));
             }
           }
-          let ord = null, set = null;
-          if (j && typeof j === 'object'){ ord = j.order; set = j.set; } else { const u = new URLSearchParams(body); ord = u.get('order'); }
-          const nov = []; const nseen = new Set(); if (ord != null) for (const raw of String(ord).split(/[,\s]+/)) { const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !nseen.has(id)){ nseen.add(id); nov.push(id); } } for (const id of baseOrder){ if(!nseen.has(id)){ nseen.add(id); nov.push(id); } } if (nov.length) { writeOrderFile(nov); if (activeProfile && profiles[activeProfile]) { profiles[activeProfile] = {order: nov.slice(), set: Object.assign({}, appliedSet)}; saveProfilesFile(); } }
-          if (set && typeof set === 'object') for (const [id,v] of Object.entries(set)) applySlotValue(env, String(id), v);
-          if (activeProfile && profiles[activeProfile]){ profiles[activeProfile] = {order:currentOrder().slice(), set:Object.assign({},appliedSet)}; saveProfilesFile(); }
-          saveOrderFile();
-          res.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-          return res.end(JSON.stringify({ok:true,order:currentOrder().slice(),chain:snapshotOf(env).chain,persisted:saveOrderFile(),activeProfile:activeProfile,note:'order is single for all tiers; set.{id}=key|url[|model] or \'-/!\' to clear; profile: name saves, use: name loads.'}));
-        }
+           let ord = null, set = null, models = null;
+           if (j && typeof j === 'object'){ ord = j.order; set = j.set; models = j.model; } else { const u = new URLSearchParams(body); ord = u.get('order'); }
+           if (j && typeof j === 'object') {
+             if (j.provider !== undefined) {
+               const request = j.provider;
+               if (!request || typeof request !== 'object' || Array.isArray(request) || !PROVIDER_IDS.includes(request.id)) return fail(res,400,'Unknown provider.');
+               if (!request.patch || typeof request.patch !== 'object' || Array.isArray(request.patch)) return fail(res,400,'Check provider settings.');
+               if (!patchProvider(env, request.id, request.patch)) return fail(res,400,'Check provider settings.');
+             }
+             if (j.routes !== undefined) {
+               if (!Array.isArray(j.routes) || j.routes.length > ROUTE_IDS.length) return fail(res,400,'Check routes.');
+               const seenRoutes = new Set();
+               for (const r of j.routes) {
+                 if (!r || !ROUTE_IDS.includes(r.id) || !PROVIDER_IDS.includes(r.provider) || seenRoutes.has(r.id)) return fail(res,400,'Check routes.');
+                 seenRoutes.add(r.id);
+               }
+               routeSettings = normalizeRouteSettings(j.routes);
+             }
+           }
+           if (models && typeof models === 'object') for (const [id, rawModel] of Object.entries(models)) {
+             if (!PROVIDER_IDS.includes(id)) continue;
+             const model = String(rawModel).trim();
+             if (model && !validModel(model)) continue;
+             patchProvider(env, id, {model});
+           }
+           if (ord != null) {
+             const nov = []; const nseen = new Set();
+             for (const raw of String(ord).split(/[,\s]+/)) { const id=String(raw).trim(); if(id && PROVIDER_IDS.includes(id) && !nseen.has(id)){ nseen.add(id); nov.push(id); } }
+             for (const id of baseOrder){ if(!nseen.has(id)){ nseen.add(id); nov.push(id); } }
+             if (nov.length) writeOrderFile(nov);
+           }
+           if (set && typeof set === 'object') for (const [id,v] of Object.entries(set)) {
+             if (!PROVIDER_IDS.includes(id)) continue;
+             applySlotValue(env, String(id), v);
+             delete providerSettings[id];
+           }
+           if (activeProfile && profiles[activeProfile]){ profiles[activeProfile] = {order:currentOrder().slice(), set:Object.assign({},appliedSet)}; saveProfilesFile(); }
+           const persisted = saveOrderFile();
+           const snap = snapshotOf(env);
+           return json(res,200,{ok:true,order:snap.order,routes:snap.routes,providers:snap.providers,chain:snap.chain,persisted,activeProfile});
+         }
         return fail(res,405,'Method not supported.');
       }
       let client = clients.get(req.headers.authorization);

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createGateway } from './server.mjs';
 
 const token = 'client-test-only-000000000000000000';
@@ -62,9 +65,85 @@ test('deep mode relays UTF-8 SSE split across network chunks', async t=>{
   assert.equal(calls[0].model,'openai-gpt-oss-120b');
   assert.equal(calls.length,1);
 });
-test('invalid configuration fails closed',()=>{
-  assert.throws(()=>createGateway({...env,AGENT_TOKENS:''}),/AGENT_TOKENS/);
+test('missing provider configuration fails closed in open and token modes',()=>{
+  assert.throws(()=>createGateway({AGENT_TOKENS:''}),/provider/);
   assert.throws(()=>createGateway({AGENT_TOKENS:token}),/provider/);
+});
+test('open mode serves configuration without a token', async t => {
+  const server = createGateway({SURPLUS_KEY:'test-s'}, async () => good());
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/config.json`);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).providers.find(p => p.id === 'surplus').hasKey, true);
+});
+function tempStore(t, order, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'a7-gateway-'));
+  const orderPath = join(dir, 'order.json');
+  writeFileSync(orderPath, JSON.stringify({order, ...extra}));
+  const oldOrder = process.env.CHAIN_ORDER_FILE;
+  const oldProfiles = process.env.CHAIN_PROFILES_FILE;
+  process.env.CHAIN_ORDER_FILE = orderPath;
+  process.env.CHAIN_PROFILES_FILE = join(dir, 'profiles.json');
+  t.after(() => {
+    if (oldOrder === undefined) delete process.env.CHAIN_ORDER_FILE; else process.env.CHAIN_ORDER_FILE = oldOrder;
+    if (oldProfiles === undefined) delete process.env.CHAIN_PROFILES_FILE; else process.env.CHAIN_PROFILES_FILE = oldProfiles;
+    rmSync(dir, {recursive:true, force:true});
+  });
+  return orderPath;
+}
+async function configServer(t, env) {
+  const server = createGateway(env, async () => good());
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
+test('three windows save providers, custom API, model and order', async t => {
+  const orderPath = tempStore(t, ['cloudru','gigachat','llm7'], {set:{llm7:'1'}});
+  const base = await configServer(t, process.env);
+  const save = body => fetch(base + '/config', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  let response = await save({provider:{id:'custom1', patch:{name:'Мой API', url:'https://example.test/v1', key:'sk-test', model:'my-model'}}});
+  assert.equal(response.status, 200);
+  response = await save({routes:[{id:'tfg',provider:'custom1'},{id:'geo',provider:'cloudru'},{id:'agent7xp',provider:'llm7'}]});
+  assert.equal(response.status, 200);
+  let snap = await (await fetch(base + '/config.json')).json();
+  assert.deepEqual(snap.routes.map(r => [r.id,r.provider]), [['tfg','custom1'],['geo','cloudru'],['agent7xp','llm7']]);
+  const custom = snap.providers.find(p => p.id === 'custom1');
+  assert.equal(custom.name, 'Мой API');
+  assert.equal(custom.url, 'https://example.test/v1');
+  assert.equal(custom.model, 'my-model');
+  assert.equal(custom.hasKey, true);
+  assert.equal(custom.active, true);
+  const base2 = await configServer(t, process.env);
+  snap = await (await fetch(base2 + '/config.json')).json();
+  assert.deepEqual(snap.routes.map(r => r.id), ['tfg','geo','agent7xp']);
+  assert.equal(snap.providers.find(p => p.id === 'custom1').model, 'my-model');
+  assert.equal(snap.providers.find(p => p.id === 'custom1').hasKey, true);
+  const file = JSON.parse(readFileSync(orderPath,'utf8'));
+  assert.equal(file.providers.custom1.key, 'sk-test');
+});
+test('model list uses provider authorization and custom endpoint', async t => {
+  const calls = [];
+  const server = createGateway({CUSTOM1_URL:'https://api.example.test/v1', CUSTOM1_KEY:'secret'}, async (url, opts) => {
+    calls.push({url, auth:opts.headers.authorization});
+    return Response.json({data:[{id:'model-a'},{id:'model-b'}]});
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/config/models?provider=custom1`);
+  assert.deepEqual(await response.json(), {models:['model-a','model-b']});
+  assert.deepEqual(calls, [{url:'https://api.example.test/v1/models', auth:'Bearer secret'}]);
+});
+test('three windows expose provider choice and model picker', async t => {
+  const base = await configServer(t, {SURPLUS_KEY:'test-s'});
+  const html = await (await fetch(base + '/config')).text();
+  assert.match(html, /По странам/);
+  assert.match(html, /Agent7XP/);
+  assert.match(html, /Tokens for Good/);
+  assert.match(html, /data-provider=/);
+  assert.match(html, /<datalist/);
+  assert.match(html, /Base URL/);
+  assert.doesNotMatch(html, /localStorage/);
 });
 test('independent Groq profiles then Gemini before anonymous backups',async t=>{
   const {post,calls}=await setup(t,n=>n===3?good():new Response(null,{status:503}),{
