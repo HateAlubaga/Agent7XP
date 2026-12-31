@@ -1,157 +1,170 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent7XP — три окна</title>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent7XP — помощник</title>
 <style>
 :root{--ink:#17212b;--paper:#f4f1e8;--line:#ddd6c8;--muted:#66717c;--accent:#b83918;--green:#1f6b4a}
-*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--paper);color:var(--ink);font:15px/1.45 "Segoe UI",Arial,sans-serif}
-main{max-width:1080px;margin:auto}h1{font-size:25px;margin:0 0 6px}.sub{color:var(--muted);margin:0 0 16px;font-size:13px}
-#now{margin-bottom:16px;font-size:14px}.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
-.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px}.card h2{font-size:16px;margin:0 0 4px}
-.status{font-size:12px;color:var(--muted);min-height:18px;margin-bottom:8px}.status.ok{color:var(--green)}
-label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}select,input{width:100%;padding:9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);font:inherit;font-size:14px}
-.modelrow{display:flex;gap:6px}.modelrow input{min-width:0}.modelrow button{flex:0 0 auto;padding:8px 10px}
-.actions{display:flex;gap:7px;margin-top:14px;flex-wrap:wrap}button{border:0;border-radius:8px;padding:9px 11px;background:var(--accent);color:#fff;font:600 13px inherit;cursor:pointer}button.ghost{background:#e8e2d7;color:var(--ink)}
-#msg{min-height:20px;margin-top:14px;font-size:13px;color:var(--muted)}
-.add{margin-top:16px;padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:12px;display:none;gap:8px;align-items:end;flex-wrap:wrap}.add label{margin:0}.add>div{min-width:150px;flex:1}
-@media(max-width:850px){.cols{grid-template-columns:1fr}body{padding:14px}}
-</style></head><body><main>
-<h1>Три окна</h1>
-<p class="sub">В каждом окне выбери своего провайдера. Порядок сверху — порядок переключения.</p>
-<div id="now"></div>
-<div class="cols" id="cards"></div>
-<div class="add" id="add"><div><label>Провайдер</label><select id="addProvider"></select></div><div><label>Ключ</label><input id="addKey" type="password" autocomplete="off" placeholder="вставь ключ"></div><div class="actions" style="margin-top:0"><button id="addSave">Добавить ключ</button><button class="ghost" id="addCancel">Отмена</button></div></div>
-<div class="actions"><button class="ghost" id="addOpen">Добавить ключ</button></div>
-<div id="msg"></div>
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 "Segoe UI",Arial,sans-serif}
+main{max-width:760px;height:100vh;height:100dvh;margin:auto;padding:20px;display:flex;flex-direction:column;gap:12px}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line);padding-bottom:12px}
+h1{font-size:20px;margin:0;white-space:nowrap}
+#status{font-size:12px;color:var(--muted);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#status.error{color:#a3332a}
+#chat{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:4px 0}
+.message{max-width:85%;padding:10px 13px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.message.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+.message.assistant{align-self:flex-start;background:#fff;border:1px solid var(--line);border-bottom-left-radius:4px}
+.message.error{align-self:stretch;max-width:none;background:transparent;color:#a3332a;border:0;padding:0;font-size:13px}
+#hints{display:flex;gap:7px;flex-wrap:wrap}
+#hints button{padding:7px 10px;background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:400}
+#composer{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;min-height:44px;max-height:160px;resize:none;padding:11px 12px;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);font:inherit}
+button{border:0;border-radius:10px;padding:11px 15px;background:var(--accent);color:#fff;font:600 14px inherit;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+@media(max-width:600px){main{padding:14px}header{display:block}h1{margin-bottom:5px}#status{text-align:left;white-space:normal}.message{max-width:94%}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Agent7XP — помощник</h1>
+<div id="status" role="status">Загрузка…</div>
+</header>
+<div id="chat" role="log" aria-live="polite" aria-label="Сообщения"></div>
+<div id="hints">
+<button type="button" data-prompt="Проверь провайдеров">Проверь провайдеров</button>
+<button type="button" data-prompt="Настрой доступ по странам">Настрой доступ по странам</button>
+<button type="button" data-prompt="Запусти Tokens for Good">Запусти Tokens for Good</button>
+<button type="button" data-prompt="Покажи статус">Покажи статус</button>
+</div>
+<form id="composer">
+<textarea id="input" rows="1" aria-label="Сообщение" placeholder="Сообщение"></textarea>
+<button id="send" type="submit">Отправить</button>
+</form>
 </main>
 <script>
-const PROVIDERS = __PROV__;
-let ROUTES = __ROUTES__;
-const NAMES = {geo:'По странам', agent7xp:'Agent7XP', tfg:'Tokens for Good'};
-const CONNECTABLE = ['groq','surplus','any','gemini','cloudru','llm7','kilo'];
-const byId = id => PROVIDERS.find(p => p.id === id) || {id,name:id,url:'',model:'',active:false,custom:false};
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const token = new URLSearchParams(location.search).get('token') || '';
 const api = path => path + (token ? (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token) : '');
-const modelsByProvider = {};
+const chat = document.getElementById('chat');
+const input = document.getElementById('input');
+const send = document.getElementById('send');
+const status = document.getElementById('status');
+const messages = [];
+const names = {geo:'По странам',agent7xp:'Agent7XP',tfg:'Tokens for Good'};
+let busy = false;
 
-function note(text, bad){ const m=document.getElementById('msg'); m.textContent=text; m.style.color=bad?'#a3332a':''; }
-function visibleProviders(){ return PROVIDERS.filter(p => p.custom || p.active || ROUTES.some(r => r.provider === p.id)); }
-function providerOptions(selected){
-  const list = visibleProviders();
-  if (!list.some(p => p.id === selected)) list.unshift(byId(selected));
-  return list.map(p => '<option value="'+esc(p.id)+'"'+(p.id===selected?' selected':'')+'>'+esc(p.name)+(p.active?'':' — не подключён')+'</option>').join('');
+function addMessage(role, text){
+  const el = document.createElement('div');
+  el.className = 'message ' + role;
+  el.textContent = text;
+  chat.appendChild(el);
+  chat.scrollTop = chat.scrollHeight;
 }
-function routeLabel(r,i){ return (i+1)+'. '+esc(NAMES[r.id] || r.id)+' — '+esc(byId(r.provider).name); }
-function render(){
-  document.getElementById('now').innerHTML = '<b>Порядок:</b> ' + ROUTES.map(routeLabel).join(' → ');
-  document.getElementById('cards').innerHTML = ROUTES.map((r,i) => {
-    const p = byId(r.provider);
-    const status = p.active ? (p.hasKey ? 'ключ сохранён' : 'подключён без ключа') : 'не подключён';
-    const custom = p.custom;
-    return '<section class="card"><h2>'+esc(NAMES[r.id] || r.id)+'</h2><div class="status '+(p.active?'ok':'')+'">'+esc(status)+'</div>'+
-      '<label>Провайдер</label><select data-provider="'+i+'">'+providerOptions(r.provider)+'</select>'+
-      (custom ? '<label>Название</label><input data-name="'+i+'" value="'+esc(p.name)+'" placeholder="Мой провайдер">'+
-        '<label>Base URL</label><input data-url="'+i+'" value="'+esc(p.url||'')+'" placeholder="https://host/v1">' : '')+
-      '<label>Ключ</label><input data-key="'+i+'" type="password" autocomplete="off" placeholder="'+(p.hasKey?'оставь пустым, чтобы не менять':'вставь ключ')+'">'+
-      '<label>Модель</label><div class="modelrow"><input data-model="'+i+'" list="models-'+i+'" value="'+esc(p.model||'')+'" placeholder="выбери или введи"><button class="ghost" data-models="'+i+'" title="Обновить список">↻</button></div>'+
-      '<datalist id="models-'+i+'"></datalist>'+
-      '<div class="actions"><button data-save="'+i+'">Сохранить</button><button class="ghost" data-first="'+i+'"'+(i===0?' disabled':'')+'>Первым</button></div></section>';
-  }).join('');
-  const rest = PROVIDERS.filter(p => !p.custom && !p.active && CONNECTABLE.includes(p.id));
-  document.getElementById('addProvider').innerHTML = rest.map(p => '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join('');
-  document.getElementById('addOpen').style.display = rest.length ? '' : 'none';
-  for (let i=0;i<ROUTES.length;i++) renderModelOptions(i);
+
+function showError(text){
+  status.classList.add('error');
+  addMessage('error', text);
 }
-function renderModelOptions(i){
-  const p = byId(ROUTES[i].provider);
-  const list = modelsByProvider[p.id] || [];
-  const dl = document.getElementById('models-'+i);
-  if (dl) dl.innerHTML = list.map(m => '<option value="'+esc(m)+'"></option>').join('');
+
+function errorText(error){
+  return error && error.message ? error.message : 'Не удалось выполнить запрос.';
 }
-async function post(body){ const r = await fetch(api('/config'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); const j = await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error?.message || ('HTTP '+r.status)); return j; }
-async function refresh(){
-  try {
-    const j = await (await fetch(api('/config.json'))).json();
-    if (Array.isArray(j.providers)) for (const p of j.providers) { const old = byId(p.id); Object.assign(old,p); }
-    if (Array.isArray(j.routes) && j.routes.length) ROUTES = j.routes;
-  } catch {}
-  render();
-  for (let i=0;i<ROUTES.length;i++) loadModels(i, true);
-}
-async function loadModels(i, quiet){
-  const id = ROUTES[i].provider;
-  const p = byId(id);
-  if (!p.active) return;
-  try {
-    const r = await fetch(api('/config/models?provider='+encodeURIComponent(id)));
-    const j = await r.json();
-    if (j.models && j.models.length) { modelsByProvider[id] = j.models; renderModelOptions(i); }
-    else if (!quiet) note(j.error || 'Список моделей пуст, введи модель вручную.', true);
-  } catch { if (!quiet) note('Не удалось загрузить модели. Введи модель вручную.', true); }
-}
-function readCard(i){
-  const p = byId(ROUTES[i].provider);
-  const provider = document.querySelector('[data-provider="'+i+'"]').value;
-  const key = document.querySelector('[data-key="'+i+'"]').value.trim();
-  const model = document.querySelector('[data-model="'+i+'"]').value.trim();
-  const patch = {};
-  if (key) patch.key = key;
-  if (model) patch.model = model;
-  if (p.custom) {
-    const name = document.querySelector('[data-name="'+i+'"]')?.value.trim();
-    const url = document.querySelector('[data-url="'+i+'"]')?.value.trim();
-    if (provider === ROUTES[i].provider) {
-      if (name) patch.name = name;
-      if (url) patch.url = url;
-    }
+
+function renderState(state){
+  const providers = Array.isArray(state.providers) ? state.providers : [];
+  const routes = Array.isArray(state.routes) ? state.routes : [];
+  const byId = id => providers.find(p => p.id === id);
+  const chain = routes.map(route => names[route.id] || route.id).join(' → ');
+  const current = routes.length ? byId(routes[0].provider) : null;
+  const parts = [];
+  if (chain) parts.push(chain + (current && current.model ? ' · ' + current.model : ''));
+  if (state.proxy && state.proxy.configured) {
+    const proxy = [state.proxy.country, state.proxy.url].filter(Boolean).join(' · ');
+    parts.push('прокси' + (proxy ? ': ' + proxy : ''));
+  } else if (state.proxy && state.proxy.country) {
+    parts.push('страна: ' + state.proxy.country);
   }
-  return {provider, patch, model};
+  if (state.tfg) {
+    const tfg = state.tfg.running ? 'запущен' : (state.tfg.configured ? 'настроен' : 'не настроен');
+    parts.push('TFG: ' + tfg);
+  }
+  status.textContent = parts.join(' · ') || 'Нет данных';
+  status.classList.remove('error');
 }
-document.addEventListener('change', async e => {
-  const sel = e.target.closest('[data-provider]');
-  if (!sel) return;
-  const i = +sel.dataset.provider;
-  ROUTES[i].provider = sel.value;
-  render();
-  await post({routes:ROUTES.map(r => ({id:r.id, provider:r.provider}))});
-  await refresh();
-  loadModels(i, true);
-});
-document.addEventListener('click', async e => {
-  const b = e.target.closest('button'); if(!b) return;
+
+async function request(path, options){
+  const response = await fetch(api(path), options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error?.message || data.error || ('HTTP ' + response.status));
+  return data;
+}
+
+async function refreshState(){
   try {
-    if (b.dataset.models !== undefined) { await loadModels(+b.dataset.models, false); return; }
-    if (b.dataset.first !== undefined) {
-      const i = +b.dataset.first;
-      ROUTES = [ROUTES[i], ...ROUTES.filter((_,j)=>j!==i)];
-      await post({routes:ROUTES.map(r => ({id:r.id,provider:r.provider}))});
-      note(NAMES[ROUTES[0].id]+' теперь первый.');
-      await refresh(); return;
-    }
-    if (b.dataset.save !== undefined) {
-      const i = +b.dataset.save;
-      const c = readCard(i);
-      await post({provider:{id:c.provider,patch:c.patch},routes:ROUTES.map((r,j) => ({id:r.id,provider:j===i?c.provider:r.provider}))});
-      ROUTES[i].provider = c.provider;
-      note('Сохранено.');
-      await refresh(); return;
-    }
-  } catch(err){ note('Не сохранилось: '+err.message, true); }
-});
-document.getElementById('addOpen').addEventListener('click', () => { document.getElementById('add').style.display='flex'; });
-document.getElementById('addCancel').addEventListener('click', () => { document.getElementById('add').style.display='none'; });
-document.getElementById('addSave').addEventListener('click', async () => {
-  const id = document.getElementById('addProvider').value;
-  const key = document.getElementById('addKey').value.trim();
-  if (!id || !key) { note('Выбери провайдера и вставь ключ.', true); return; }
+    renderState(await request('/config.json'));
+  } catch (error) {
+    status.textContent = 'Состояние недоступно';
+    showError('Не удалось обновить состояние: ' + errorText(error));
+  }
+}
+
+async function submit(text){
+  const content = text.trim();
+  if (!content || busy) return;
+  busy = true;
+  send.disabled = true;
+  input.value = '';
+  input.style.height = 'auto';
+  addMessage('user', content);
+  messages.push({role:'user', content});
+  status.textContent = 'Думаю…';
   try {
-    await post({provider:{id,patch:{key}}});
-    document.getElementById('addKey').value='';
-    document.getElementById('add').style.display='none';
-    note('Ключ сохранён.');
-    await refresh();
-  } catch(err){ note('Не сохранилось: '+err.message, true); }
+    const data = await request('/config/assistant', {
+      method:'POST',
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({messages:messages.slice(-20)})
+    });
+    if (typeof data.reply !== 'string') throw new Error('Сервер вернул ответ без текста.');
+    addMessage('assistant', data.reply);
+    messages.push({role:'assistant', content:data.reply});
+    await refreshState();
+  } catch (error) {
+    showError('Ошибка: ' + errorText(error));
+    await refreshState();
+  } finally {
+    busy = false;
+    send.disabled = false;
+    input.focus();
+  }
+}
+
+document.getElementById('composer').addEventListener('submit', event => {
+  event.preventDefault();
+  submit(input.value);
 });
-render();
-for (let i=0;i<ROUTES.length;i++) loadModels(i, true);
-</script></body></html>
+
+input.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    submit(input.value);
+  }
+});
+
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+});
+
+document.getElementById('hints').addEventListener('click', event => {
+  const button = event.target.closest('button[data-prompt]');
+  if (button) submit(button.dataset.prompt);
+});
+
+refreshState();
+input.focus();
+</script>
+</body>
+</html>

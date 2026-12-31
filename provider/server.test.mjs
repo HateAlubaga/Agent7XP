@@ -134,16 +134,57 @@ test('model list uses provider authorization and custom endpoint', async t => {
   assert.deepEqual(await response.json(), {models:['model-a','model-b']});
   assert.deepEqual(calls, [{url:'https://api.example.test/v1/models', auth:'Bearer secret'}]);
 });
-test('three windows expose provider choice and model picker', async t => {
+test('assistant page is one chat without manual panels or localStorage', async t => {
   const base = await configServer(t, {SURPLUS_KEY:'test-s'});
   const html = await (await fetch(base + '/config')).text();
-  assert.match(html, /По странам/);
-  assert.match(html, /Agent7XP/);
+  assert.match(html, /Agent7XP — помощник/);
   assert.match(html, /Tokens for Good/);
-  assert.match(html, /data-provider=/);
-  assert.match(html, /<datalist/);
-  assert.match(html, /Base URL/);
+  assert.match(html, /\/config\/assistant/);
   assert.doesNotMatch(html, /localStorage/);
+  assert.doesNotMatch(html, /data-provider=/);
+});
+test('assistant executes actions and never exposes saved secrets', async t => {
+  const orderPath = tempStore(t, ['surplus']);
+  const calls = [];
+  const server = createGateway(process.env, async (url, opts) => {
+    calls.push({url, body:JSON.parse(opts.body)});
+    return Response.json({choices:[{message:{content:'{"action":"set_proxy","url":"http://user-{country}:secret@proxy.example:8080","country":"de"}'}}]});
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const response = await fetch(base + '/config/assistant', {
+    method:'POST', headers:{'content-type':'application/json'},
+    body:JSON.stringify({messages:[{role:'user', content:'Настрой Германию'}]})
+  });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.action, 'set_proxy');
+  assert.equal(result.state.proxy.country, 'DE');
+  assert.equal(result.state.proxy.url, 'http://proxy.example:8080');
+  assert.doesNotMatch(JSON.stringify(result), /secret|user-\{country\}/);
+  const snap = await (await fetch(base + '/config.json')).json();
+  assert.equal(snap.proxy.country, 'DE');
+  assert.doesNotMatch(JSON.stringify(snap), /secret|user-\{country\}/);
+  const file = JSON.parse(readFileSync(orderPath, 'utf8'));
+  assert.equal(file.proxy.country, 'DE');
+  assert.match(file.proxy.url, /secret/);
+  assert.equal(calls[0].body.messages[0].role, 'system');
+});
+test('assistant saves provider keys server-side without returning them', async t => {
+  tempStore(t, ['surplus']);
+  const server = createGateway(process.env, async () => Response.json({choices:[{message:{content:'{"action":"set_provider","id":"custom1","key":"sk-secret","url":"https://api.example.com/v1","model":"my-model"}'}}]}));
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const result = await (await fetch(base + '/config/assistant', {
+    method:'POST', headers:{'content-type':'application/json'},
+    body:JSON.stringify({messages:[{role:'user', content:'Сохрани мой API'}]})
+  })).json();
+  assert.equal(result.state.providers.find(p => p.id === 'custom1').hasKey, true);
+  assert.doesNotMatch(JSON.stringify(result), /sk-secret/);
+  const snap = await (await fetch(base + '/config.json')).json();
+  assert.doesNotMatch(JSON.stringify(snap), /sk-secret/);
 });
 test('independent Groq profiles then Gemini before anonymous backups',async t=>{
   const {post,calls}=await setup(t,n=>n===3?good():new Response(null,{status:503}),{

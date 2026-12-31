@@ -104,4 +104,5 @@ rl*.json
 run_cfg.json
 loc_*.html
 ru_check.html
-
+node_modules/
+chain-profiles.json

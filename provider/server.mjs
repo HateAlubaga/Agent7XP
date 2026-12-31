@@ -3,6 +3,9 @@ import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
 
 const opencodeSession = 'ses_' + randomBytes(16).toString('hex');
 
@@ -17,6 +20,10 @@ const ROUTE_IDS = ['geo','agent7xp','tfg'];
 const DEFAULT_ROUTE_PROVIDERS = {geo:'cloudru', agent7xp:'groq', tfg:'llm7'};
 let routeSettings = [];
 let providerSettings = {};
+let proxySettings = { url:'', country:'' };
+let tfgSettings = { key:'', running:false, scheduleMinutes:0, last:'', lastAt:0 };
+const proxyAgents = new Map();
+const tfgRuntime = { timer:null, busy:false };
 
 function defaultRouteSettings(){
   return ROUTE_IDS.map(id => ({id, provider:DEFAULT_ROUTE_PROVIDERS[id]}));
@@ -46,7 +53,7 @@ async function refreshCloudruToken(env){
   const rq = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => c === 'x' ? (Math.random() * 16 | 0).toString(16) : (Math.random() * 4 | 0x8).toString(16));
   for (const grant of ['client_credentials', 'urn:ietf:params:oauth:grant-type:sa-key']) {
     try {
-      const r = await fetch('https://ngw.devices.sberbank.ru/api/v2/oauth', { method: 'POST', headers: { Authorization: 'Basic ' + basic, RqUID: rq, 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: grant }).toString(), signal: AbortSignal.timeout(20000) });
+      const r = await providerFetch(fetch, 'https://ngw.devices.sberbank.ru/api/v2/oauth', { method: 'POST', headers: { Authorization: 'Basic ' + basic, RqUID: rq, 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: grant }).toString(), signal: AbortSignal.timeout(20000) });
       const t = await r.text();
       let j = null; try { j = JSON.parse(t); } catch {}
       if (j && j.access_token) { cloudruTokCache.token = env.CLOUDRU_KEY = j.access_token; cloudruTokCache.exp = Date.now() + 25 * 60 * 1000; cloudruTokCache.usingToken = true; console.error('[cloudru-oauth] exchanged OK len=' + j.access_token.length + ' grant=' + grant); return; }
@@ -58,7 +65,7 @@ async function refreshCloudruToken(env){
 
 
 const orderFile = () => process.env.CHAIN_ORDER_FILE || 'chain-order.json';
-function writeOrderFile(list){ try{ const p=orderFile(); writeFileSync(p, JSON.stringify({order:list.slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings},null,2),'utf8'); console.error('[dbg-write] WROTE '+p+' order len='+list.length); return true; }catch(e){ console.error('[dbg-write] FAIL '+e.message); return false; } }
+function writeOrderFile(list){ try{ const p=orderFile(); writeFileSync(p, JSON.stringify({order:list.slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings, proxy:proxySettings, tfg:tfgSettings},null,2),'utf8'); console.error('[dbg-write] WROTE '+p+' order len='+list.length); return true; }catch(e){ console.error('[dbg-write] FAIL '+e.message); return false; } }
 function currentOrder(){
   let saved = baseOrder.slice();
   try {
@@ -81,7 +88,14 @@ function ensureOrderFileHasCloudru(){ try{ const p=orderFile(); const raw=readFi
 
 
 function loadOrderFile(env){
+  proxySettings = { url:'', country:'' };
+  tfgSettings = { key:'', running:false, scheduleMinutes:0, last:'', lastAt:0, lastStatus:'' };
   try {
+    if (typeof env.PROXY_URL === 'string') proxySettings = { url: validProxyUrl(env.PROXY_URL), country: safeCountry(env.PROXY_COUNTRY) };
+    if (typeof env.TFG_API_KEY === 'string') tfgSettings.key = env.TFG_API_KEY.trim().slice(0, 512);
+    if (!tfgSettings.key && env === process.env) {
+      try { const local = JSON.parse(readFileSync('tfg.key.json','utf8')); if (typeof local.api_key === 'string') tfgSettings.key = local.api_key.trim().slice(0, 512); } catch {}
+    }
     const raw = readFileSync(orderFile(),'utf8');
     if (!raw || !raw.trim()){ ensureOrderFileHasCloudru(); return false; }
     const j = JSON.parse(raw);
@@ -91,11 +105,30 @@ function loadOrderFile(env){
       if (typeof model === 'string' && model) { const me = modelEnv(id); if (me) { env[me] = model; modelOverrides[id] = model; } }
     }
     providerSettings = j.providers && typeof j.providers === 'object' && !Array.isArray(j.providers) ? j.providers : {};
+    if (j.proxy && typeof j.proxy === 'object') proxySettings = {
+      url: validProxyUrl(j.proxy.url),
+      country: safeCountry(j.proxy.country)
+    };
+    if (j.tfg && typeof j.tfg === 'object') tfgSettings = {
+      key: typeof j.tfg.key === 'string' ? j.tfg.key.slice(0, 512) : '',
+      running: j.tfg.running === true,
+      scheduleMinutes: Number.isFinite(j.tfg.scheduleMinutes) ? Math.max(0, Math.min(1440, j.tfg.scheduleMinutes)) : 0,
+      last: typeof j.tfg.last === 'string' ? j.tfg.last.slice(0, 2000) : '',
+      lastAt: Number.isFinite(j.tfg.lastAt) ? j.tfg.lastAt : 0,
+      lastStatus: typeof j.tfg.lastStatus === 'string' ? j.tfg.lastStatus.slice(0, 200) : ''
+    };
+    if (!proxySettings.url && typeof env.PROXY_URL === 'string') {
+      proxySettings = { url: validProxyUrl(env.PROXY_URL), country: String(env.PROXY_COUNTRY || '').toUpperCase().slice(0,2) };
+    }
+    if (!tfgSettings.key && typeof env.TFG_API_KEY === 'string') tfgSettings.key = env.TFG_API_KEY.trim();
+    if (!tfgSettings.key && env === process.env) {
+      try { const local = JSON.parse(readFileSync('tfg.key.json','utf8')); if (typeof local.api_key === 'string') tfgSettings.key = local.api_key.trim(); } catch {}
+    }
     for (const [id, p] of Object.entries(providerSettings)) applyStoredProvider(env, id, p);
     return true;
   } catch { return false; }
 }
-function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings},null,2),'utf8'); return true; } catch { return false; } }
+function saveOrderFile(){ try { writeFileSync(orderFile(), JSON.stringify({order:currentOrder().slice(), set:appliedSet, models:modelOverrides, routes:routeSettings, providers:providerSettings, proxy:proxySettings, tfg:tfgSettings},null,2),'utf8'); return true; } catch { return false; } }
 console.error('[cloudru-oauth] startup key present: ' + (!!process.env.CLOUDRU_KEY) + ' dot-split: ' + ((process.env.CLOUDRU_KEY || '').split('.').length === 2));
 
 const profilesFile = () => process.env.CHAIN_PROFILES_FILE || 'chain-profiles.json';
@@ -164,6 +197,109 @@ const providerHint = id => ({ groq:'key; free-tier 10 rpm (gpt-oss-120b)', surpl
 
 const isCustom = id => /^custom[123]$/.test(id);
 function validModel(model){ return typeof model === 'string' && model.length > 0 && model.length <= 200 && !/[\r\n|]/.test(model); }
+function validProxyUrl(raw){
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  if (value.length > 1000 || /[\r\n]/.test(value)) return '';
+  try {
+    const u = new URL(value.replaceAll('{country}','us').replaceAll('{COUNTRY}','US'));
+    if (!['http:','https:'].includes(u.protocol) || !u.hostname) return '';
+    return value;
+  } catch { return ''; }
+}
+function safeCountry(raw){
+  const c = String(raw || '').trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(c) ? c : '';
+}
+function maskProxy(raw){
+  if (!raw) return '';
+  try {
+    const u = new URL(raw.replaceAll('{country}','us').replaceAll('{COUNTRY}','US'));
+    return u.protocol + '//' + u.hostname + (u.port ? ':' + u.port : '');
+  } catch { return 'задан'; }
+}
+function publicProxyState(){
+  return { configured: !!proxySettings.url, url: maskProxy(proxySettings.url), country: proxySettings.country || '' };
+}
+function publicTfgState(){
+  return {
+    configured: !!tfgSettings.key,
+    running: !!tfgSettings.running,
+    scheduleMinutes: tfgSettings.scheduleMinutes || 0,
+    last: tfgSettings.last || '',
+    lastAt: tfgSettings.lastAt || 0,
+    lastStatus: tfgSettings.lastStatus || ''
+  };
+}
+function proxyUrlFor(country = proxySettings.country){
+  const code = safeCountry(country);
+  const raw = proxySettings.url;
+  if (!raw) return '';
+  if (!raw.includes('{country}') && !raw.includes('{COUNTRY}')) return raw;
+  if (!code) return '';
+  return raw.replaceAll('{country}', code.toLowerCase()).replaceAll('{COUNTRY}', code);
+}
+function proxyDispatcher(){
+  const url = proxyUrlFor();
+  if (!url) return undefined;
+  if (!proxyAgents.has(url)) proxyAgents.set(url, new ProxyAgent(url));
+  return proxyAgents.get(url);
+}
+function proxiedFetch(url, opts = {}){
+  const directFetch = undiciFetch;
+  if (!proxySettings.url) return directFetch(url, opts);
+  const dispatcher = proxyDispatcher();
+  if (!dispatcher) throw Error('Прокси настроен, но страна не указана.');
+  return directFetch(url, {...opts, dispatcher});
+}
+function maskedError(err){
+  return String(err && err.message || err || 'ошибка').replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s/@]+:[^\s/@]+@/g, m => m.replace(/:\/\/[^@]+@/, '://***@')).slice(0, 300);
+}
+function displayUrl(raw){
+  if (!raw) return '';
+  try {
+    const u = new URL(String(raw).replaceAll('{country}','us').replaceAll('{COUNTRY}','US'));
+    u.username = ''; u.password = ''; u.search = ''; u.hash = '';
+    return u.href;
+  } catch { return ''; }
+}
+function redactSecrets(text, env = process.env){
+  let out = String(text || '');
+  const envSecrets = Object.entries(env || {})
+    .filter(([name, value]) => /(KEY|TOKEN|SECRET|PASSWORD|PROXY_URL)/i.test(name) && typeof value === 'string' && value.length >= 6)
+    .map(([, value]) => value);
+  const secrets = [proxySettings.url, tfgSettings.key, ...envSecrets, ...Object.values(providerSettings).flatMap(p => [
+    p && typeof p.key === 'string' ? p.key : '',
+    p && typeof p.url === 'string' ? p.url : ''
+  ])].filter(x => typeof x === 'string' && x.length >= 4);
+  for (const secret of secrets) out = out.split(secret).join('***');
+  return out;
+}
+function privateIPv4(ip){
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4 || p.some(n => !Number.isInteger(n))) return true;
+  return p[0] === 0 || p[0] === 10 || p[0] === 127 || (p[0] === 169 && p[1] === 254) ||
+    (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168) ||
+    (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || p[0] >= 224;
+}
+function privateIP(ip){
+  const v = isIP(ip);
+  if (v === 4) return privateIPv4(ip);
+  if (v === 6) {
+    const s = ip.toLowerCase();
+    return s === '::1' || s === '::' || s.startsWith('fc') || s.startsWith('fd') || s.startsWith('fe8') || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb');
+  }
+  return true;
+}
+async function assertPublicHttpUrl(raw){
+  let u;
+  try { u = new URL(String(raw)); } catch { throw Error('Нужен полный http(s):// адрес.'); }
+  if (!['http:','https:'].includes(u.protocol) || u.username || u.password) throw Error('Нужен публичный HTTP(S) адрес без логина и пароля в строке.');
+  if (!u.hostname || u.hostname === 'localhost' || u.hostname.endsWith('.local')) throw Error('Этот адрес недоступен для проверки.');
+  const addresses = isIP(u.hostname) ? [{address:u.hostname}] : await lookup(u.hostname, {all:true, verbatim:true});
+  if (!addresses.length || addresses.some(x => privateIP(x.address))) throw Error('Этот адрес недоступен для проверки.');
+  return u.href;
+}
 function applyStoredProvider(env, id, p){
   if (!PROVIDER_IDS.includes(id) || !p || typeof p !== 'object') return;
   const ke = keyOneEnv(id), ue = urlEnv(id), me = modelEnv(id), ef = enableEnv(id);
@@ -400,7 +536,7 @@ function snapshotOf(env){
       const customUrl = isCustom(id) && typeof stored.url === 'string' ? stored.url : '';
       const customName = isCustom(id) && typeof stored.name === 'string' && stored.name.trim() ? stored.name.trim() : '';
       return {
-        id, name:customName || s.n, env:keyEnv(id), url:customUrl || s.u,
+        id, name:customName || s.n, env:keyEnv(id), url:displayUrl(customUrl || s.u),
         custom: isCustom(id),
         model: modelOf(env,id),
         hasKey:s.keys.length>0, anonymous:s.ann,
@@ -414,11 +550,18 @@ function snapshotOf(env){
     flags: { llm7: (env.ENABLE_LLM7==='1'), kilo: (env.ENABLE_KILO==='1') },
     profiles: Object.keys(profiles),
     activeProfile: activeProfile || null,
-    persistedOrderFile: orderFile()
+    persistedOrderFile: orderFile(),
+    proxy: publicProxyState(),
+    tfg: publicTfgState()
   };
 }
 
-async function fetchModels(env, id, request){
+function providerFetch(request, url, opts = {}){
+  if (proxySettings.url && request === fetch) return proxiedFetch(url, opts);
+  return request(url, opts);
+}
+
+async function fetchModels(env, id, request, timeoutMs = 20000){
   const s = slotsOf(env)[id];
   if (!s) return {models:[], error:'Неизвестный провайдер.'};
   const url = modelsUrl(s.u);
@@ -429,7 +572,7 @@ async function fetchModels(env, id, request){
   if (s.hdr) Object.assign(headers, s.hdr);
   let response;
   try {
-    response = await request(url, {headers, redirect:'error', signal:AbortSignal.timeout(20000)});
+    response = await providerFetch(request, url, {headers, redirect:'error', signal:AbortSignal.timeout(timeoutMs)});
   } catch {
     return {models:[], error:'Провайдер не ответил. Введи модель вручную.'};
   }
@@ -454,6 +597,530 @@ async function fetchModels(env, id, request){
   }
   if (!models.length) return {models:[], error:'Список пуст. Введи модель вручную.'};
   return {models};
+}
+
+async function completeTarget(target, messages, request, maxTokens = 1600, timeoutMs = 45000){
+  const headers = {'content-type':'application/json'};
+  if (target.key) headers.authorization = `Bearer ${target.key}`;
+  if (target.hdr) Object.assign(headers, target.hdr);
+  const upstream = await providerFetch(request, target.url, {
+    method:'POST', headers, redirect:'error',
+    signal:AbortSignal.timeout(timeoutMs),
+    body:JSON.stringify({model:target.model, messages, stream:false, max_tokens:maxTokens, temperature:0.2})
+  });
+  if (!upstream.ok) {
+    await upstream.body?.cancel();
+    throw Error('HTTP ' + upstream.status);
+  }
+  let text = '';
+  for await (const piece of content(upstream)) text += piece;
+  if (!text.trim()) throw Error('пустой ответ');
+  return text;
+}
+
+async function completeWithChain(env, messages, request, maxTokens = 1600){
+  const errors = [];
+  for (const target of chainOf(env)) {
+    try { return await completeTarget(target, messages, request, maxTokens); }
+    catch (e) { errors.push(target.name + ': ' + maskedError(e)); }
+  }
+  throw Error(errors.length ? errors.join('; ') : 'Нет активных провайдеров.');
+}
+
+function parseAction(text){
+  let value = String(text || '').trim();
+  if (value.startsWith('```')) value = value.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  try { return JSON.parse(value); }
+  catch {
+    const start = value.indexOf('{'), end = value.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try { return JSON.parse(value.slice(start, end + 1)); } catch { return null; }
+  }
+}
+
+async function webSearch(query, request){
+  const q = String(query || '').trim().slice(0, 300);
+  if (!q) return [];
+  const url = 'https://www.bing.com/search?format=rss&q=' + encodeURIComponent(q);
+  const r = await providerFetch(request, url, {
+    headers:{'user-agent':'Mozilla/5.0'}, redirect:'error', signal:AbortSignal.timeout(20000)
+  });
+  if (!r.ok) { await r.body?.cancel(); throw Error('Поиск недоступен: HTTP ' + r.status); }
+  const xml = (await r.text()).slice(0, 1024 * 1024);
+  const clean = s => String(s || '').replace(/<!\[CDATA\[|\]\]>/g, '').replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'").trim();
+  const out = [];
+  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const item = m[1];
+    const title = clean(item.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
+    const link = clean(item.match(/<link>([\s\S]*?)<\/link>/)?.[1]);
+    const snippet = clean(item.match(/<description>([\s\S]*?)<\/description>/)?.[1]);
+    if (!title || !link) continue;
+    out.push({title, url:link, snippet});
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+async function fetchPublicPage(raw, request){
+  let current = await assertPublicHttpUrl(raw);
+  for (let redirects = 0; redirects < 4; redirects++) {
+    const r = await providerFetch(request, current, {
+      headers:{'user-agent':'Mozilla/5.0','accept':'text/html,text/plain;q=0.9'},
+      redirect:'manual', signal:AbortSignal.timeout(25000)
+    });
+    if ([301,302,303,307,308].includes(r.status)) {
+      const location = r.headers.get('location');
+      await r.body?.cancel();
+      if (!location) throw Error('Перенаправление без адреса.');
+      current = await assertPublicHttpUrl(new URL(location, current).href);
+      continue;
+    }
+    if (!r.ok) { await r.body?.cancel(); throw Error('HTTP ' + r.status); }
+    const type = r.headers.get('content-type') || '';
+    if (type && !/text\/|json|xml/i.test(type)) { await r.body?.cancel(); return {url:current, text:'[Не текстовый файл: ' + type.slice(0, 80) + ']'}; }
+    const rawText = (await r.text()).slice(0, 1024 * 1024);
+    const text = rawText
+      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ').replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ').trim();
+    return {url:current, text:text.slice(0, 16000)};
+  }
+  throw Error('Слишком много перенаправлений.');
+}
+
+function canonicalUrl(raw){
+  try {
+    const u = new URL(String(raw));
+    u.hash = '';
+    if ((u.protocol === 'https:' && u.port === '443') || (u.protocol === 'http:' && u.port === '80')) u.port = '';
+    u.pathname = u.pathname.replace(/\/+$/, '') || '/';
+    return u.href;
+  } catch { return String(raw || ''); }
+}
+
+function tfgText(result){
+  const content = result && result.result && Array.isArray(result.result.content) ? result.result.content : [];
+  return content.map(x => x && typeof x.text === 'string' ? x.text : '').filter(Boolean).join('\n');
+}
+
+function newTfgSession(request){
+  let sessionId = '', id = 0;
+  const rpc = async (method, params = {}) => {
+    if (!tfgSettings.key) throw Error('Не задан ключ Tokens for Good.');
+    const headers = {'content-type':'application/json','X-TFG-Api-Key':tfgSettings.key};
+    if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+    const notification = method.startsWith('notifications/');
+    const r = await providerFetch(request, 'https://tokensforgood.ai/mcp', {
+      method:'POST', headers, redirect:'error', signal:AbortSignal.timeout(45000),
+      body:JSON.stringify(notification ? {jsonrpc:'2.0', method, params} : {jsonrpc:'2.0', id:++id, method, params})
+    });
+    sessionId = r.headers.get('mcp-session-id') || sessionId;
+    if (notification) {
+      await r.body?.cancel();
+      if (!r.ok) throw Error('TFG: HTTP ' + r.status);
+      return {};
+    }
+    const data = await r.json().catch(() => null);
+    if (!r.ok || !data || data.error) throw Error('TFG: ' + (data && data.error && data.error.message || ('HTTP ' + r.status)));
+    return data;
+  };
+  return {
+    rpc,
+    async init(){
+      await rpc('initialize', {protocolVersion:'2025-06-18', capabilities:{}, clientInfo:{name:'agent7xp-gateway', version:'1.0'}});
+      await rpc('notifications/initialized');
+    },
+    async tool(name, args = {}){
+      const result = await rpc('tools/call', {name, arguments:args});
+      return {raw:result, text:tfgText(result), isError:result.result && result.result.isError === true};
+    }
+  };
+}
+
+function isUuid(value){
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+function findClaimId(text){
+  const raw = String(text || '');
+  try {
+    const data = JSON.parse(raw);
+    const direct = data && (data.claim_id || data.claimId);
+    if (isUuid(direct)) return direct;
+    const seen = new Set();
+    const stack = [data];
+    while (stack.length) {
+      const value = stack.shift();
+      if (!value || typeof value !== 'object' || seen.has(value)) continue;
+      seen.add(value);
+      if (isUuid(value.claim_id)) return value.claim_id;
+      for (const nested of Object.values(value)) if (nested && typeof nested === 'object') stack.push(nested);
+    }
+  } catch {}
+  const match = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+  return match ? match[0] : '';
+}
+
+async function researchTfgClaim(session, brief, request){
+  const methodology = await session.tool('get_methodology', {step:'research'});
+  const messages = [
+    {role:'system', content:'Ты исследуешь некоммерческую организацию для Tokens for Good. Отвечай ТОЛЬКО одним JSON-объектом без markdown. Действия: {"action":"search","query":"..."}, {"action":"fetch","url":"https://..."}, {"action":"submit","report_markdown":"...","estimated_tokens":1234}, {"action":"no_evidence","report_markdown":"...","estimated_tokens":1234}, {"action":"release"}. Используй только реально открытые страницы. Цитаты в EVIDENCE TABLE должны дословно присутствовать на указанных страницах. Не выдумывай источники, числа и цитаты. Если ничего не найдено, честно используй no_evidence. Сначала изучи методику и задание, затем сделай 3–8 поисков/загрузок и подготовь полный отчёт. Отчёт должен содержать PROMPT 1–5, SUMMARY REPORT 1–7, EVIDENCE TABLE и SOURCES.'},
+    {role:'user', content:'ЗАДАНИЕ:\n' + brief.slice(0, 16000) + '\n\nМЕТОДИКА:\n' + methodology.text.slice(0, 30000)}
+  ];
+  const sources = new Map();
+  let final = null;
+  for (let step = 0; step < 16; step++) {
+    const answer = await completeWithChain(tfgRunEnv, messages, request, 6000);
+    const action = parseAction(answer);
+    if (!action || typeof action.action !== 'string') {
+      messages.push({role:'assistant', content:answer.slice(0, 2000)}, {role:'user', content:'Верни один корректный JSON с действием search, fetch, submit, no_evidence или release.'});
+      continue;
+    }
+    if (action.action === 'search') {
+      let result;
+      try { result = await webSearch(action.query, request); }
+      catch (e) { result = {error:maskedError(e)}; }
+      messages.push({role:'assistant', content:JSON.stringify(action)}, {role:'user', content:'РЕЗУЛЬТАТ ПОИСКА:\n' + JSON.stringify(result).slice(0, 12000)});
+      continue;
+    }
+    if (action.action === 'fetch') {
+      let result;
+      try {
+        result = await fetchPublicPage(action.url, request);
+        sources.set(canonicalUrl(action.url), result.text);
+        sources.set(canonicalUrl(result.url), result.text);
+      }
+      catch (e) { result = {error:maskedError(e)}; }
+      messages.push({role:'assistant', content:JSON.stringify(action)}, {role:'user', content:'ТЕКСТ СТРАНИЦЫ:\n' + JSON.stringify(result).slice(0, 20000)});
+      continue;
+    }
+    if (action.action === 'submit' || action.action === 'no_evidence') { final = action; break; }
+    if (action.action === 'release') return {released:true};
+    messages.push({role:'assistant', content:JSON.stringify(action)}, {role:'user', content:'Неизвестное действие.'});
+  }
+  if (!final) throw Error('Модель не подготовила отчёт за отведённые шаги.');
+  const report = String(final.report_markdown || '');
+  if (report.length < 5000 || !/EVIDENCE TABLE/i.test(report) || /example\.com/i.test(report)) {
+    throw Error('Отчёт не прошёл локальную проверку: нужна полная структура, таблица доказательств и реальные источники.');
+  }
+  if (final.action === 'no_evidence') {
+    return {noEvidence:true, report, estimatedTokens:Number(final.estimated_tokens) || 0};
+  }
+  const evidenceRows = [...report.matchAll(/^\|\s*(a1|a2|a3|b|c|d|e|f)\s*\|([\s\S]*?)\|\s*(https?:\/\/[^\s|]+)\s*\|/gim)];
+  const seenQuotes = new Set();
+  for (const match of evidenceRows) {
+    const quote = match[2].trim().replace(/^"|"$/g, '');
+    const sourceUrl = match[3].trim();
+    if (!quote || !sourceUrl || seenQuotes.has(match[1] + '|' + quote)) continue;
+    seenQuotes.add(match[1] + '|' + quote);
+    const sourceKey = canonicalUrl(sourceUrl);
+    if (!sources.has(sourceKey)) throw Error('Цитата ссылается на страницу, которую исследователь не открывал: ' + sourceUrl.slice(0, 160));
+    const page = sources.get(sourceKey).replace(/\s+/g, ' ').toLowerCase();
+    const needle = quote.replace(/\s+/g, ' ').toLowerCase();
+    if (needle.length < 12 || !page.includes(needle)) throw Error('Цитата не найдена дословно на указанной странице: ' + quote.slice(0, 120));
+  }
+  if (!seenQuotes.size && final.action !== 'no_evidence') {
+    throw Error('В отчёте нет заполненных строк доказательств. Используй честный no_evidence, если данных нет.');
+  }
+  return {report, estimatedTokens:Number(final.estimated_tokens) || 0, sources:[...sources.keys()]};
+}
+
+let tfgRunEnv = null;
+
+async function runTfgOnce(env, request){
+  if (tfgRuntime.busy) return {busy:true};
+  tfgRuntime.busy = true;
+  tfgRunEnv = env;
+  let researchClaimId = '';
+  try {
+    const session = newTfgSession(request);
+    await session.init();
+    let result = await session.tool('get_next_validation');
+    if (!/No assignment available/i.test(result.text) && !result.isError) {
+      tfgSettings.last = 'Есть задание на валидацию — обрабатываю.';
+      return await processTfgValidation(session, result.text, request);
+    }
+    result = await session.tool('get_next_consolidation');
+    if (!/No assignment available/i.test(result.text) && !result.isError) {
+      tfgSettings.last = 'Есть задание на консолидацию — обрабатываю.';
+      return await processTfgConsolidation(session, result.text, request);
+    }
+    result = await session.tool('claim_org', {platform:'agent7xp-gateway'});
+    if (/No orgs available/i.test(result.text)) {
+      tfgSettings.last = 'Сейчас нет доступных заданий.';
+      tfgSettings.lastStatus = 'empty';
+      return {ok:true, empty:true, message:tfgSettings.last};
+    }
+    if (result.isError) throw Error('TFG: ' + result.text.slice(0, 300));
+    const claimId = findClaimId(result.text);
+    if (!claimId) throw Error('TFG не вернул claim_id: ' + result.text.slice(0, 200));
+    researchClaimId = claimId;
+    tfgSettings.last = 'Получена организация, исследую…';
+    const research = await researchTfgClaim(session, result.text, request);
+    if (research.released) {
+      await session.tool('release_claim', {claim_id:claimId});
+      researchClaimId = '';
+      tfgSettings.last = 'Задание освобождено: исследование не выполнено.';
+      tfgSettings.lastStatus = 'released';
+      return {ok:true, released:true};
+    }
+    const submitted = await session.tool('submit_report', {
+      claim_id:claimId,
+      report_markdown:research.report,
+      estimated_tokens:research.estimatedTokens,
+      model_used:'agent7xp-assistant',
+      prompt_version:'3.0',
+      no_evidence:research.noEvidence === true
+    });
+    if (submitted.isError) throw Error('TFG отклонил отчёт: ' + submitted.text.slice(0, 500));
+    researchClaimId = '';
+    tfgSettings.last = research.noEvidence ? 'Отправлен честный отчёт: доказательств не найдено.' : 'Отчёт отправлен в Tokens for Good.';
+    tfgSettings.lastStatus = 'submitted';
+    return {ok:true, submitted:true, noEvidence:research.noEvidence === true};
+  } catch (e) {
+    if (researchClaimId) {
+      try {
+        const session = newTfgSession(request);
+        await session.init();
+        await session.tool('release_claim', {claim_id:researchClaimId});
+      } catch {}
+    }
+    tfgSettings.last = redactSecrets(maskedError(e));
+    tfgSettings.lastStatus = 'error';
+    return {ok:false, error:tfgSettings.last};
+  } finally {
+    tfgSettings.lastAt = Date.now();
+    tfgRuntime.busy = false;
+    tfgRunEnv = null;
+    saveOrderFile();
+  }
+}
+
+async function processTfgValidation(session, text, request){
+  const claimId = findClaimId(text);
+  const methodology = await session.tool('get_methodology', {step:'validate'});
+  const answer = await completeWithChain(tfgRunEnv, [
+    {role:'system', content:'Ты валидатор Tokens for Good. Используй ТОЛЬКО переданные кэшированные страницы. Ничего не добавляй. Верни ТОЛЬКО JSON: {"validated_reports":[{"claim_id":"...","report_markdown":"..."}],"validation_notes":"...","estimated_tokens":1234}. Если отчёты чистые, верни пустой массив. Можно удалять неподтверждённые строки и исправлять цитаты дословно по кэшу.'},
+    {role:'user', content:'ЗАДАНИЕ:\n' + text.slice(0, 50000) + '\n\nМЕТОДИКА:\n' + methodology.text.slice(0, 25000)}
+  ], request, 8000);
+  const parsed = parseAction(answer);
+  if (!parsed || !Array.isArray(parsed.validated_reports)) throw Error('Модель не вернула результат валидации.');
+  const result = await session.tool('submit_validation', {
+    claim_id:claimId,
+    validated_reports:parsed.validated_reports,
+    validation_notes:String(parsed.validation_notes || '').slice(0, 2000),
+    estimated_tokens:Number(parsed.estimated_tokens) || 0
+  });
+  if (result.isError) throw Error('TFG отклонил валидацию: ' + result.text.slice(0, 400));
+  tfgSettings.last = 'Валидация выполнена.';
+  tfgSettings.lastStatus = 'validated';
+  return {ok:true, validated:true};
+}
+
+async function processTfgConsolidation(session, text, request){
+  const claimId = findClaimId(text);
+  const methodology = await session.tool('get_methodology', {step:'consolidate'});
+  const answer = await completeWithChain(tfgRunEnv, [
+    {role:'system', content:'Ты консолидатор Tokens for Good. Объедини отчёты строго по методике, не выдумывай доказательства. Верни ТОЛЬКО JSON: {"report_markdown":"...","disagreement_rows":[],"estimated_tokens":1234}.'},
+    {role:'user', content:'ЗАДАНИЕ:\n' + text.slice(0, 60000) + '\n\nМЕТОДИКА:\n' + methodology.text.slice(0, 25000)}
+  ], request, 10000);
+  const parsed = parseAction(answer);
+  if (!parsed || typeof parsed.report_markdown !== 'string') throw Error('Модель не вернула объединённый отчёт.');
+  const result = await session.tool('submit_report', {
+    claim_id:claimId,
+    report_markdown:parsed.report_markdown,
+    estimated_tokens:Number(parsed.estimated_tokens) || 0,
+    model_used:'agent7xp-assistant',
+    prompt_version:'3.0',
+    disagreement_rows:Array.isArray(parsed.disagreement_rows) ? parsed.disagreement_rows.slice(0, 8) : []
+  });
+  if (result.isError) throw Error('TFG отклонил консолидацию: ' + result.text.slice(0, 400));
+  tfgSettings.last = 'Консолидация выполнена.';
+  tfgSettings.lastStatus = 'consolidated';
+  return {ok:true, consolidated:true};
+}
+
+function syncTfgTimer(env, request){
+  if (tfgRuntime.timer) { clearInterval(tfgRuntime.timer); tfgRuntime.timer = null; }
+  if (!tfgSettings.running || !tfgSettings.scheduleMinutes) return;
+  const minutes = Math.max(5, Math.min(1440, tfgSettings.scheduleMinutes));
+  tfgRuntime.timer = setInterval(() => { runTfgOnce(env, request).catch(() => {}); }, minutes * 60 * 1000);
+  if (tfgRuntime.timer.unref) tfgRuntime.timer.unref();
+}
+
+const ASSISTANT_SYSTEM = `Ты — встроенный ИИ-помощник Agent7XP. Отвечай по-русски, коротко и по делу.
+Твоя задача: настраивать провайдеров, ключи, модели и их порядок, проверять модели и доступ, настраивать доступ по странам через HTTP(S)-прокси, запускать и останавливать Tokens for Good.
+Если для действия не хватает данных, задай один короткий вопрос (например, попроси прокси-URL или API-ключ). Не выдумывай ключи и адреса.
+Не показывай секреты. Показывай только, что ключ задан.
+
+Если нужно выполнить действие, верни ТОЛЬКО один JSON-объект без markdown. Обычный текст верни, если действие не требуется.
+Доступные действия:
+{"action":"status"} — состояние сервера;
+{"action":"set_provider","id":"groq|surplus|any|gemini|gigachat|cloudru|deepseek|openrouter|zai|opencode|llm7|kilo|custom1|custom2|custom3","key":"...","url":"https://...","model":"...","clear":false} — сохранить ключ/URL/модель; для llm7/kilo пустой key включает анонимный режим. clear=true удаляет настройки провайдера;
+{"action":"set_order","order":["groq","gemini"]} — поставить указанных провайдеров первыми;
+{"action":"set_routes","routes":[{"id":"geo|agent7xp|tfg","provider":"groq"}]} — назначить провайдера сценариям;
+{"action":"check_providers"} — проверить активных провайдеров через /models и короткий запрос;
+{"action":"set_proxy","url":"http://логин-{country}:пароль@host:port","country":"US"} — сохранить HTTP(S)-прокси и страну; {country} заменяется кодом страны в нижнем регистре, {COUNTRY} — в верхнем. Если прокси уже настроен, для смены страны достаточно country без url;
+{"action":"clear_proxy"} — отключить прокси;
+{"action":"check_proxy"} — проверить, через какую страну сейчас идёт выход;
+{"action":"tfg_status"} — состояние Tokens for Good;
+{"action":"tfg_key","key":"tfg_live_..."} — сохранить ключ Tokens for Good;
+{"action":"tfg_start","intervalMinutes":30} — запустить фоновый цикл Tokens for Good;
+{"action":"tfg_stop"} — остановить цикл;
+{"action":"tfg_run_now"} — запустить одну проверку заданий сейчас;
+{"action":"help"} — список возможностей.
+
+Для доступа по странам объясни: нужен HTTP(S)-прокси, страна выбирается кодом (US, DE, RU и т.п.), желательно с {country} в логине. Если пользователь просто выбрал страну, но прокси не настроен, попроси адрес прокси.
+После смены настроек кратко сообщи результат. Не предлагай ручные формы.`;
+
+function assistantState(env){
+  const snap = snapshotOf(env);
+  return {
+    ...snap,
+    chain: snap.chain.map(x => ({name:x.name, model:x.model, hasKey:x.hasKey}))
+  };
+}
+
+async function executeAssistantAction(env, request, action){
+  if (!action || typeof action !== 'object') return {reply:'Опиши, что нужно настроить.'};
+  const name = String(action.action || '');
+  if (name === 'help') return {reply:'Могу настроить провайдера и модель, проверить доступ, сменить страну через прокси, запустить или остановить Tokens for Good. Просто напиши, что сделать.'};
+  if (name === 'status') {
+    const s = assistantState(env);
+    const active = s.providers.filter(p => p.active).map(p => p.name + ' (' + p.model + ')');
+    return {
+      reply:'Активны: ' + (active.join(', ') || 'нет') + '.\nПервый маршрут: ' + (s.routes[0] ? s.routes[0].provider : 'не задан') + '.\nПрокси: ' + (s.proxy.configured ? (s.proxy.url + (s.proxy.country ? ', ' + s.proxy.country : '')) : 'не задан') + '.\nTokens for Good: ' + (s.tfg.running ? 'запущен' : 'остановлен') + (s.tfg.last ? '. ' + s.tfg.last : ''),
+      state:s
+    };
+  }
+  if (name === 'set_provider') {
+    const id = String(action.id || '');
+    if (!PROVIDER_IDS.includes(id)) return {reply:'Неизвестный провайдер: ' + id, error:true};
+    if (action.clear === true) {
+      patchProvider(env, id, {clear:true});
+      saveOrderFile();
+      return {reply:'Настройки ' + id + ' удалены.', state:assistantState(env)};
+    }
+    const patch = {};
+    if (typeof action.key === 'string') patch.key = action.key.trim();
+    if (typeof action.model === 'string') patch.model = action.model.trim();
+    if (typeof action.url === 'string' && action.url.trim()) {
+      try { patch.url = await assertPublicHttpUrl(chatUrl(action.url.trim())); }
+      catch (e) { return {reply:maskedError(e), error:true}; }
+    }
+    if ((id === 'llm7' || id === 'kilo') && action.key === '') patch.enable = true;
+    if (!Object.keys(patch).length) return {reply:'Нечего сохранять: укажи ключ, модель или URL.', error:true};
+    if (!patchProvider(env, id, patch)) return {reply:'Не удалось сохранить настройки ' + id + '.', error:true};
+    saveOrderFile();
+    return {reply:'Настройки ' + id + ' сохранены.', state:assistantState(env)};
+  }
+  if (name === 'set_order') {
+    if (!Array.isArray(action.order)) return {reply:'Нужен список провайдеров.', error:true};
+    const order = applyOrder(action.order);
+    if (!order.length) return {reply:'Не удалось изменить порядок.', error:true};
+    writeOrderFile(order);
+    saveOrderFile();
+    return {reply:'Порядок сохранён: ' + order.slice(0, 6).join(' → ') + (order.length > 6 ? '…' : ''), state:assistantState(env)};
+  }
+  if (name === 'set_routes') {
+    if (!Array.isArray(action.routes)) return {reply:'Нужны маршруты.', error:true};
+    const seen = new Set();
+    for (const r of action.routes) {
+      if (!r || !ROUTE_IDS.includes(r.id) || !PROVIDER_IDS.includes(r.provider) || seen.has(r.id)) return {reply:'Некорректные маршруты.', error:true};
+      seen.add(r.id);
+    }
+    routeSettings = normalizeRouteSettings(action.routes);
+    saveOrderFile();
+    return {reply:'Маршруты сохранены.', state:assistantState(env)};
+  }
+  if (name === 'check_providers') {
+    const ones = slotsOf(env);
+    const unique = PROVIDER_IDS.filter(id => ones[id] && ones[id].u && (ones[id].keys.length || ones[id].ann));
+    const lines = await Promise.all(unique.slice(0, 12).map(async id => {
+      const p = ones[id];
+      const listed = await fetchModels(env, id, request, 10000);
+      const model = modelOf(env, id);
+      let status;
+      try {
+        const started = Date.now();
+        await completeTarget({name:p.n, url:p.u, key:p.keys[0], model, hdr:p.hdr}, [{role:'user', content:'Ответь одним словом: ok'}], request, 16, 12000);
+        status = 'работает, ' + (Date.now() - started) + ' мс';
+      } catch (e) { status = 'ошибка: ' + maskedError(e); }
+      return p.n + ': ' + status + '; модели: ' + (listed.models.length ? listed.models.slice(0, 5).join(', ') : (listed.error || 'нет'));
+    }));
+    return {reply:lines.join('\n') || 'Нет активных провайдеров.', state:assistantState(env)};
+  }
+  if (name === 'set_proxy') {
+    const raw = String(action.url || '').trim();
+    const country = safeCountry(action.country);
+    if (action.country && !country) return {reply:'Страна задаётся двумя буквами: US, DE, RU.', error:true};
+    if (!raw && action.country) {
+      if (!proxySettings.url) return {reply:'Сначала задай адрес HTTP(S)-прокси, потом можно будет менять страну.'};
+      proxySettings.country = country;
+      proxyAgents.clear();
+      saveOrderFile();
+      return {reply:'Страна изменена: ' + (proxySettings.country || 'не задана'), state:assistantState(env)};
+    }
+    if (!raw) return {reply:'Пришли адрес HTTP(S)-прокси. Если страна подставляется в логин, используй {country}.'};
+    const url = validProxyUrl(raw);
+    if (!url) return {reply:'Нужен корректный HTTP(S)-прокси, например http://логин-{country}:пароль@host:port', error:true};
+    if ((url.includes('{country}') || url.includes('{COUNTRY}')) && !country) {
+      return {reply:'Для этого прокси нужна страна: US, DE, RU и т.п.'};
+    }
+    proxySettings = {url, country};
+    proxyAgents.clear();
+    saveOrderFile();
+    return {reply:'Прокси сохранён' + (proxySettings.country ? ', страна ' + proxySettings.country : '') + '. Проверю выход.', state:assistantState(env)};
+  }
+  if (name === 'clear_proxy') {
+    proxySettings = {url:'', country:''};
+    proxyAgents.clear();
+    saveOrderFile();
+    return {reply:'Прокси отключён.', state:assistantState(env)};
+  }
+  if (name === 'check_proxy') {
+    try {
+      const r = await proxiedFetch('https://ipwho.is/', {headers:{accept:'application/json'}, redirect:'error', signal:AbortSignal.timeout(25000)});
+      const data = await r.json();
+      if (!r.ok || data.success === false) throw Error(data.message || ('HTTP ' + r.status));
+      return {reply:'Выход через ' + (data.country || 'неизвестную страну') + ' (' + (data.country_code || '?') + '), IP ' + (data.ip || '?') + '.', state:assistantState(env)};
+    } catch (e) { return {reply:'Прокси не работает: ' + maskedError(e), error:true, state:assistantState(env)}; }
+  }
+  if (name === 'tfg_status') {
+    const s = publicTfgState();
+    return {reply:'Tokens for Good: ' + (s.configured ? 'ключ задан' : 'ключ не задан') + ', ' + (s.running ? 'запущен каждые ' + s.scheduleMinutes + ' мин' : 'остановлен') + (s.last ? '. ' + s.last : ''), state:assistantState(env)};
+  }
+  if (name === 'tfg_key') {
+    const key = String(action.key || '').trim();
+    if (!key || key.length > 512 || /[\r\n]/.test(key)) return {reply:'Нужен корректный ключ Tokens for Good.', error:true};
+    tfgSettings.key = key;
+    saveOrderFile();
+    return {reply:'Ключ Tokens for Good сохранён.', state:assistantState(env)};
+  }
+  if (name === 'tfg_start') {
+    if (!tfgSettings.key) return {reply:'Сначала пришли ключ Tokens for Good с tokensforgood.ai/contribute.'};
+    const minutes = Math.max(5, Math.min(1440, Number(action.intervalMinutes) || 30));
+    tfgSettings.running = true;
+    tfgSettings.scheduleMinutes = minutes;
+    saveOrderFile();
+    syncTfgTimer(env, request);
+    runTfgOnce(env, request).catch(() => {});
+    return {reply:'Tokens for Good запущен. Проверка каждые ' + minutes + ' мин; первый запуск уже пошёл.', state:assistantState(env)};
+  }
+  if (name === 'tfg_stop') {
+    tfgSettings.running = false;
+    tfgSettings.scheduleMinutes = 0;
+    saveOrderFile();
+    syncTfgTimer(env, request);
+    return {reply:'Tokens for Good остановлен.', state:assistantState(env)};
+  }
+  if (name === 'tfg_run_now') {
+    if (!tfgSettings.key) return {reply:'Сначала пришли ключ Tokens for Good.'};
+    runTfgOnce(env, request).catch(() => {});
+    return {reply:'Запустил одну проверку Tokens for Good. Статус появится через минуту.', state:assistantState(env)};
+  }
+  return {reply:'Неизвестное действие. Напиши «помощь» или опиши задачу.', error:true};
 }
 
 function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
@@ -483,163 +1150,175 @@ function readUiHtml(){
   try { return readFileSync(p, 'utf8'); } catch(e){ RESOLVED_UI = null; const p2 = resolveUiPath(); if (p2) { try { return readFileSync(p2,'utf8'); } catch(e2){ console.error('[ui] read fail2', p2, e2.message); return null; } } console.error('[ui] read fail', p, e.message); return null; }
 }
 const EMBEDDED_UI = `<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent7XP — три окна</title>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent7XP — помощник</title>
 <style>
 :root{--ink:#17212b;--paper:#f4f1e8;--line:#ddd6c8;--muted:#66717c;--accent:#b83918;--green:#1f6b4a}
-*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--paper);color:var(--ink);font:15px/1.45 "Segoe UI",Arial,sans-serif}
-main{max-width:1080px;margin:auto}h1{font-size:25px;margin:0 0 6px}.sub{color:var(--muted);margin:0 0 16px;font-size:13px}
-#now{margin-bottom:16px;font-size:14px}.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
-.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px}.card h2{font-size:16px;margin:0 0 4px}
-.status{font-size:12px;color:var(--muted);min-height:18px;margin-bottom:8px}.status.ok{color:var(--green)}
-label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}select,input{width:100%;padding:9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);font:inherit;font-size:14px}
-.modelrow{display:flex;gap:6px}.modelrow input{min-width:0}.modelrow button{flex:0 0 auto;padding:8px 10px}
-.actions{display:flex;gap:7px;margin-top:14px;flex-wrap:wrap}button{border:0;border-radius:8px;padding:9px 11px;background:var(--accent);color:#fff;font:600 13px inherit;cursor:pointer}button.ghost{background:#e8e2d7;color:var(--ink)}
-#msg{min-height:20px;margin-top:14px;font-size:13px;color:var(--muted)}
-.add{margin-top:16px;padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:12px;display:none;gap:8px;align-items:end;flex-wrap:wrap}.add label{margin:0}.add>div{min-width:150px;flex:1}
-@media(max-width:850px){.cols{grid-template-columns:1fr}body{padding:14px}}
-</style></head><body><main>
-<h1>Три окна</h1>
-<p class="sub">В каждом окне выбери своего провайдера. Порядок сверху — порядок переключения.</p>
-<div id="now"></div>
-<div class="cols" id="cards"></div>
-<div class="add" id="add"><div><label>Провайдер</label><select id="addProvider"></select></div><div><label>Ключ</label><input id="addKey" type="password" autocomplete="off" placeholder="вставь ключ"></div><div class="actions" style="margin-top:0"><button id="addSave">Добавить ключ</button><button class="ghost" id="addCancel">Отмена</button></div></div>
-<div class="actions"><button class="ghost" id="addOpen">Добавить ключ</button></div>
-<div id="msg"></div>
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 "Segoe UI",Arial,sans-serif}
+main{max-width:760px;height:100vh;height:100dvh;margin:auto;padding:20px;display:flex;flex-direction:column;gap:12px}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line);padding-bottom:12px}
+h1{font-size:20px;margin:0;white-space:nowrap}
+#status{font-size:12px;color:var(--muted);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#status.error{color:#a3332a}
+#chat{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:4px 0}
+.message{max-width:85%;padding:10px 13px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.message.user{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+.message.assistant{align-self:flex-start;background:#fff;border:1px solid var(--line);border-bottom-left-radius:4px}
+.message.error{align-self:stretch;max-width:none;background:transparent;color:#a3332a;border:0;padding:0;font-size:13px}
+#hints{display:flex;gap:7px;flex-wrap:wrap}
+#hints button{padding:7px 10px;background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:400}
+#composer{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;min-height:44px;max-height:160px;resize:none;padding:11px 12px;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);font:inherit}
+button{border:0;border-radius:10px;padding:11px 15px;background:var(--accent);color:#fff;font:600 14px inherit;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+@media(max-width:600px){main{padding:14px}header{display:block}h1{margin-bottom:5px}#status{text-align:left;white-space:normal}.message{max-width:94%}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Agent7XP — помощник</h1>
+<div id="status" role="status">Загрузка…</div>
+</header>
+<div id="chat" role="log" aria-live="polite" aria-label="Сообщения"></div>
+<div id="hints">
+<button type="button" data-prompt="Проверь провайдеров">Проверь провайдеров</button>
+<button type="button" data-prompt="Настрой доступ по странам">Настрой доступ по странам</button>
+<button type="button" data-prompt="Запусти Tokens for Good">Запусти Tokens for Good</button>
+<button type="button" data-prompt="Покажи статус">Покажи статус</button>
+</div>
+<form id="composer">
+<textarea id="input" rows="1" aria-label="Сообщение" placeholder="Сообщение"></textarea>
+<button id="send" type="submit">Отправить</button>
+</form>
 </main>
 <script>
-const PROVIDERS = __PROV__;
-let ROUTES = __ROUTES__;
-const NAMES = {geo:'По странам', agent7xp:'Agent7XP', tfg:'Tokens for Good'};
-const CONNECTABLE = ['groq','surplus','any','gemini','cloudru','llm7','kilo'];
-const byId = id => PROVIDERS.find(p => p.id === id) || {id,name:id,url:'',model:'',active:false,custom:false};
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const token = new URLSearchParams(location.search).get('token') || '';
 const api = path => path + (token ? (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token) : '');
-const modelsByProvider = {};
+const chat = document.getElementById('chat');
+const input = document.getElementById('input');
+const send = document.getElementById('send');
+const status = document.getElementById('status');
+const messages = [];
+const names = {geo:'По странам',agent7xp:'Agent7XP',tfg:'Tokens for Good'};
+let busy = false;
 
-function note(text, bad){ const m=document.getElementById('msg'); m.textContent=text; m.style.color=bad?'#a3332a':''; }
-function visibleProviders(){ return PROVIDERS.filter(p => p.custom || p.active || ROUTES.some(r => r.provider === p.id)); }
-function providerOptions(selected){
-  const list = visibleProviders();
-  if (!list.some(p => p.id === selected)) list.unshift(byId(selected));
-  return list.map(p => '<option value="'+esc(p.id)+'"'+(p.id===selected?' selected':'')+'>'+esc(p.name)+(p.active?'':' — не подключён')+'</option>').join('');
+function addMessage(role, text){
+  const el = document.createElement('div');
+  el.className = 'message ' + role;
+  el.textContent = text;
+  chat.appendChild(el);
+  chat.scrollTop = chat.scrollHeight;
 }
-function routeLabel(r,i){ return (i+1)+'. '+esc(NAMES[r.id] || r.id)+' — '+esc(byId(r.provider).name); }
-function render(){
-  document.getElementById('now').innerHTML = '<b>Порядок:</b> ' + ROUTES.map(routeLabel).join(' → ');
-  document.getElementById('cards').innerHTML = ROUTES.map((r,i) => {
-    const p = byId(r.provider);
-    const status = p.active ? (p.hasKey ? 'ключ сохранён' : 'подключён без ключа') : 'не подключён';
-    const custom = p.custom;
-    return '<section class="card"><h2>'+esc(NAMES[r.id] || r.id)+'</h2><div class="status '+(p.active?'ok':'')+'">'+esc(status)+'</div>'+
-      '<label>Провайдер</label><select data-provider="'+i+'">'+providerOptions(r.provider)+'</select>'+
-      (custom ? '<label>Название</label><input data-name="'+i+'" value="'+esc(p.name)+'" placeholder="Мой провайдер">'+
-        '<label>Base URL</label><input data-url="'+i+'" value="'+esc(p.url||'')+'" placeholder="https://host/v1">' : '')+
-      '<label>Ключ</label><input data-key="'+i+'" type="password" autocomplete="off" placeholder="'+(p.hasKey?'оставь пустым, чтобы не менять':'вставь ключ')+'">'+
-      '<label>Модель</label><div class="modelrow"><input data-model="'+i+'" list="models-'+i+'" value="'+esc(p.model||'')+'" placeholder="выбери или введи"><button class="ghost" data-models="'+i+'" title="Обновить список">↻</button></div>'+
-      '<datalist id="models-'+i+'"></datalist>'+
-      '<div class="actions"><button data-save="'+i+'">Сохранить</button><button class="ghost" data-first="'+i+'"'+(i===0?' disabled':'')+'>Первым</button></div></section>';
-  }).join('');
-  const rest = PROVIDERS.filter(p => !p.custom && !p.active && CONNECTABLE.includes(p.id));
-  document.getElementById('addProvider').innerHTML = rest.map(p => '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join('');
-  document.getElementById('addOpen').style.display = rest.length ? '' : 'none';
-  for (let i=0;i<ROUTES.length;i++) renderModelOptions(i);
+
+function showError(text){
+  status.classList.add('error');
+  addMessage('error', text);
 }
-function renderModelOptions(i){
-  const p = byId(ROUTES[i].provider);
-  const list = modelsByProvider[p.id] || [];
-  const dl = document.getElementById('models-'+i);
-  if (dl) dl.innerHTML = list.map(m => '<option value="'+esc(m)+'"></option>').join('');
+
+function errorText(error){
+  return error && error.message ? error.message : 'Не удалось выполнить запрос.';
 }
-async function post(body){ const r = await fetch(api('/config'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); const j = await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error?.message || ('HTTP '+r.status)); return j; }
-async function refresh(){
-  try {
-    const j = await (await fetch(api('/config.json'))).json();
-    if (Array.isArray(j.providers)) for (const p of j.providers) { const old = byId(p.id); Object.assign(old,p); }
-    if (Array.isArray(j.routes) && j.routes.length) ROUTES = j.routes;
-  } catch {}
-  render();
-  for (let i=0;i<ROUTES.length;i++) loadModels(i, true);
-}
-async function loadModels(i, quiet){
-  const id = ROUTES[i].provider;
-  const p = byId(id);
-  if (!p.active) return;
-  try {
-    const r = await fetch(api('/config/models?provider='+encodeURIComponent(id)));
-    const j = await r.json();
-    if (j.models && j.models.length) { modelsByProvider[id] = j.models; renderModelOptions(i); }
-    else if (!quiet) note(j.error || 'Список моделей пуст, введи модель вручную.', true);
-  } catch { if (!quiet) note('Не удалось загрузить модели. Введи модель вручную.', true); }
-}
-function readCard(i){
-  const p = byId(ROUTES[i].provider);
-  const provider = document.querySelector('[data-provider="'+i+'"]').value;
-  const key = document.querySelector('[data-key="'+i+'"]').value.trim();
-  const model = document.querySelector('[data-model="'+i+'"]').value.trim();
-  const patch = {};
-  if (key) patch.key = key;
-  if (model) patch.model = model;
-  if (p.custom) {
-    const name = document.querySelector('[data-name="'+i+'"]')?.value.trim();
-    const url = document.querySelector('[data-url="'+i+'"]')?.value.trim();
-    if (provider === ROUTES[i].provider) {
-      if (name) patch.name = name;
-      if (url) patch.url = url;
-    }
+
+function renderState(state){
+  const providers = Array.isArray(state.providers) ? state.providers : [];
+  const routes = Array.isArray(state.routes) ? state.routes : [];
+  const byId = id => providers.find(p => p.id === id);
+  const chain = routes.map(route => names[route.id] || route.id).join(' → ');
+  const current = routes.length ? byId(routes[0].provider) : null;
+  const parts = [];
+  if (chain) parts.push(chain + (current && current.model ? ' · ' + current.model : ''));
+  if (state.proxy && state.proxy.configured) {
+    const proxy = [state.proxy.country, state.proxy.url].filter(Boolean).join(' · ');
+    parts.push('прокси' + (proxy ? ': ' + proxy : ''));
+  } else if (state.proxy && state.proxy.country) {
+    parts.push('страна: ' + state.proxy.country);
   }
-  return {provider, patch, model};
+  if (state.tfg) {
+    const tfg = state.tfg.running ? 'запущен' : (state.tfg.configured ? 'настроен' : 'не настроен');
+    parts.push('TFG: ' + tfg);
+  }
+  status.textContent = parts.join(' · ') || 'Нет данных';
+  status.classList.remove('error');
 }
-document.addEventListener('change', async e => {
-  const sel = e.target.closest('[data-provider]');
-  if (!sel) return;
-  const i = +sel.dataset.provider;
-  ROUTES[i].provider = sel.value;
-  render();
-  await post({routes:ROUTES.map(r => ({id:r.id, provider:r.provider}))});
-  await refresh();
-  loadModels(i, true);
-});
-document.addEventListener('click', async e => {
-  const b = e.target.closest('button'); if(!b) return;
+
+async function request(path, options){
+  const response = await fetch(api(path), options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error?.message || data.error || ('HTTP ' + response.status));
+  return data;
+}
+
+async function refreshState(){
   try {
-    if (b.dataset.models !== undefined) { await loadModels(+b.dataset.models, false); return; }
-    if (b.dataset.first !== undefined) {
-      const i = +b.dataset.first;
-      ROUTES = [ROUTES[i], ...ROUTES.filter((_,j)=>j!==i)];
-      await post({routes:ROUTES.map(r => ({id:r.id,provider:r.provider}))});
-      note(NAMES[ROUTES[0].id]+' теперь первый.');
-      await refresh(); return;
-    }
-    if (b.dataset.save !== undefined) {
-      const i = +b.dataset.save;
-      const c = readCard(i);
-      await post({provider:{id:c.provider,patch:c.patch},routes:ROUTES.map((r,j) => ({id:r.id,provider:j===i?c.provider:r.provider}))});
-      ROUTES[i].provider = c.provider;
-      note('Сохранено.');
-      await refresh(); return;
-    }
-  } catch(err){ note('Не сохранилось: '+err.message, true); }
-});
-document.getElementById('addOpen').addEventListener('click', () => { document.getElementById('add').style.display='flex'; });
-document.getElementById('addCancel').addEventListener('click', () => { document.getElementById('add').style.display='none'; });
-document.getElementById('addSave').addEventListener('click', async () => {
-  const id = document.getElementById('addProvider').value;
-  const key = document.getElementById('addKey').value.trim();
-  if (!id || !key) { note('Выбери провайдера и вставь ключ.', true); return; }
+    renderState(await request('/config.json'));
+  } catch (error) {
+    status.textContent = 'Состояние недоступно';
+    showError('Не удалось обновить состояние: ' + errorText(error));
+  }
+}
+
+async function submit(text){
+  const content = text.trim();
+  if (!content || busy) return;
+  busy = true;
+  send.disabled = true;
+  input.value = '';
+  input.style.height = 'auto';
+  addMessage('user', content);
+  messages.push({role:'user', content});
+  status.textContent = 'Думаю…';
   try {
-    await post({provider:{id,patch:{key}}});
-    document.getElementById('addKey').value='';
-    document.getElementById('add').style.display='none';
-    note('Ключ сохранён.');
-    await refresh();
-  } catch(err){ note('Не сохранилось: '+err.message, true); }
+    const data = await request('/config/assistant', {
+      method:'POST',
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({messages:messages.slice(-20)})
+    });
+    if (typeof data.reply !== 'string') throw new Error('Сервер вернул ответ без текста.');
+    addMessage('assistant', data.reply);
+    messages.push({role:'assistant', content:data.reply});
+    await refreshState();
+  } catch (error) {
+    showError('Ошибка: ' + errorText(error));
+    await refreshState();
+  } finally {
+    busy = false;
+    send.disabled = false;
+    input.focus();
+  }
+}
+
+document.getElementById('composer').addEventListener('submit', event => {
+  event.preventDefault();
+  submit(input.value);
 });
-render();
-for (let i=0;i<ROUTES.length;i++) loadModels(i, true);
-</script></body></html>
-`;
+
+input.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    submit(input.value);
+  }
+});
+
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+});
+
+document.getElementById('hints').addEventListener('click', event => {
+  const button = event.target.closest('button[data-prompt]');
+  if (button) submit(button.dataset.prompt);
+});
+
+refreshState();
+input.focus();
+</script>
+</body>
+</html>`;
 function fallbackHtml(){ return EMBEDDED_UI; }
 
 function tokenOk(req, clients){
@@ -655,10 +1334,15 @@ export function createGateway(env, request = fetch) {
   const clients = new Map((env.AGENT_TOKENS || '').split(',').map(s=>s.trim())
     .filter(Boolean).map(token=>[`Bearer ${token}`, {start:0, count:0}]));
   if (env === process.env) { loadOrderFile(env); ensureOrderFileHasCloudru(); }
-  else { routeSettings = []; providerSettings = {}; }
+  else {
+    routeSettings = []; providerSettings = {};
+    proxySettings = { url:'', country:'' };
+    tfgSettings = { key:'', running:false, scheduleMinutes:0, last:'', lastAt:0, lastStatus:'' };
+  }
   if (!planFor(env,'agent-fast').length) throw Error('Configure at least one provider');
   const rpm = Number(env.RPM || 12);
   if (!Number.isSafeInteger(rpm) || rpm < 1) throw Error('Invalid RPM');
+  if (env === process.env) syncTfgTimer(env, request);
   if (!cloudruTokCache.started) {
     cloudruTokCache.started = true;
     refreshCloudruToken(env).catch(() => {});
@@ -681,6 +1365,34 @@ export function createGateway(env, request = fetch) {
         const id = String(url.searchParams.get('provider') || '');
         if (!PROVIDER_IDS.includes(id)) return json(res,200,{models:[],error:'Неизвестный провайдер.'});
         return json(res,200,await fetchModels(env,id,request));
+      }
+      if (url.pathname === '/config/assistant') {
+        if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
+        if (req.method !== 'POST') return fail(res,405,'Method not supported.');
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 128 * 1024) return fail(res,413,'Сообщение слишком длинное.');
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { return fail(res,400,'Некорректный JSON.'); }
+        const messages = Array.isArray(body.messages) ? body.messages : [];
+        if (!messages.length || messages.length > 30 || !messages.every(m => m && ['user','assistant'].includes(m.role) && typeof m.content === 'string' && m.content.length <= 16000)) {
+          return fail(res,400,'Проверь сообщения.');
+        }
+        try {
+          const answer = await completeWithChain(env, [
+            {role:'system', content:ASSISTANT_SYSTEM},
+            ...messages.slice(-20).map(m => ({role:m.role, content:m.content}))
+          ], request, 1400);
+          const action = parseAction(answer);
+          const result = action ? await executeAssistantAction(env, request, action) : {reply:answer.trim()};
+          return json(res,200,{reply:redactSecrets(result.reply, env), state:result.state || assistantState(env), action:action && action.action || null});
+        } catch (e) {
+          return json(res,200,{reply:'Не удалось выполнить: ' + redactSecrets(maskedError(e), env), state:assistantState(env), error:true});
+        }
       }
       if (url.pathname === '/config') {
         if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
@@ -821,7 +1533,7 @@ export function createGateway(env, request = fetch) {
           const timeout = Math.min(35000,Math.floor(remaining/(plan.length-index)));
           const signal = AbortSignal.any([abort.signal,AbortSignal.timeout(timeout)]);
           try {
-            const upstream = await request(target.url, {
+             const upstream = await providerFetch(request, target.url, {
               method:'POST', headers, redirect:'error', signal,
               body:JSON.stringify({model:target.model,messages,stream,max_tokens,temperature:0.2})
             });
