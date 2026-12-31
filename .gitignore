@@ -86,3 +86,6 @@ patch_*.js
 local_agent_smoke.js
 railway_smoke.js
 
+pg_live*.html
+railway_agent_smoke.js
+
