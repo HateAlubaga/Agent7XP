@@ -283,9 +283,38 @@ function resolveUiPath(){
 function readUiHtml(){
   const p = resolveUiPath();
   if (!p) return null;
-  try { return fsread(p); } catch(e){ console.error('[ui] read fail', p, e.message); return null; }
+  try { return readFileSync(p, 'utf8'); } catch(e){ console.error('[ui] read fail', p, e.message); return null; }
 }
-function fsread(p){ return readFileSync(p, 'utf8'); }
+function fallbackHtml(){ return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Agent7XP - provider setup</title>
+<style>body{background:#f4f1e8;color:#17212b;font-family:Segoe UI,Arial,sans-serif;font-size:15px;line-height:1.5;margin:0;padding:16px}
+.cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}@media(max-width:1100px){.cols{grid-template-columns:1fr 1fr}}@media(max-width:720px){.cols{grid-template-columns:1fr}}
+.card{background:#fff;border:1px solid #e0d9cc;border-radius:12px;padding:14px}.muted{color:#5f6d7b;font-size:12.5px}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}button{background:#eef3ee;border:1px solid #d6cfc0;border-radius:8px;padding:7px 10px;cursor:pointer}
+button.primary{background:#1f6b4a;color:#fff}input{background:#fff;border:1px solid #d6cfc0;border-radius:8px;padding:7px 9px;min-width:160px}
+.li{display:flex;gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid #efe9dc}.idx{color:#8a939e;min-width:16px}
+.on{background:#e6f3ea;color:#1f6b4a;border-radius:8px;padding:2px 8px;font-size:12px}.off{background:#f9e8e5;color:#a3332a;border-radius:8px;padding:2px 8px;font-size:12px}
+</style></head><body><div class="eyebrow" style="font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:#c03716">Agent7XP</div>
+<h1>Provider setup</h1><p class="muted">One queue for every mode. Keys on the left, queue in the middle, what really runs on the right. No key/flag = route is skipped and does not burn a try.</p>
+<div class="cols"><div class="card"><h2>1. This agent</h2>
+<div class="row"><button data-preset="fast">Fast</button><button data-preset="rufree">RU-free</button><button data-preset="paid">Paid</button><button data-preset="all">All</button></div>
+<div class="row"><input id="pname" placeholder="agent name (lat, -, _)"><button id="psave">Save agent</button><button id="puse">Load</button></div>
+<div class="muted" id="pbox"></div></div>
+<div class="card"><h2>2. Queue</h2><div class="row"><input id="order" placeholder="groq,groq,surplus,any,gemini,gigachat,cloudru,llm7,kilo"><button id="apply" class="primary">Apply</button></div>
+<div class="muted">Saved agent = its keys + its own order. Preset buttons fill the queue for that agent.</div></div>
+<div class="card"><h2>3. Live view</h2><div id="chain"></div>
+<div class="row"><label><input type="checkbox" id="flg-llm7"> LLM7 free tier</label><label style="margin-left:10px"><input type="checkbox" id="flg-kilo"> Kilo free tier</label></div>
+<div id="ok" class="muted"></div></div></div>
+<script>
+const q='';let order=[];try{order=JSON.parse('__ORDER__')}catch(order=[]);const presets={fast:['groq','gemini','cloudru'],rufree:['cloudru','gigachat','llm7','kilo'],paid:['gemini','any','openrouter','surplus'],all:['groq','surplus','any','gemini','gigachat','cloudru','deepseek','openrouter','zai','opencode','llm7','kilo']};
+const postJson=async b=>{try{return (await fetch('/config'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)})).ok}catch{return false}};
+const refresh=async()=>{try{const j=await(await fetch('/config.json'+q)).json();if(Array.isArray(j.chain)){const c=document.getElementById('chain');if(c)c.innerHTML=j.chain.map(t=>'<div class="li"><span class="idx">'+(j.chain.indexOf(t)+1)+'.</span><span style="font-weight:600">'+esc(t.name)+'</span> <small class="muted">'+(t.model||'')+'</small><span class="'+ (t.hasKey?'on':'off')+'">'+ (t.hasKey?'has key':'no key')+'</span></div>').join('');} if(j.flags){document.getElementById('flg-llm7').checked=j.flags.llm7==='1'||j.flags.llm7===true;document.getElementById('flg-kilo').checked=j.flags.kilo==='1'||j.flags.kilo===true;} if(Array.isArray(j.order))order=j.order;const io=document.getElementById('order');if(io&&document.activeElement!==io)io.value=order.join(', ');}catch{} };
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+document.addEventListener('click',async e=>{const t=e.target;const pr=t.dataset.preset;if(pr){await postJson({order:(presets[pr]||[]).join(',')});await refresh();} if(t.id==='apply'){const v=document.getElementById('order').value;if(v&&v.trim()){await postJson({order:v});await refresh();document.getElementById('ok').textContent='Applied: '+v;}} if(t.id==='psave'){const n=document.getElementById('pname').value.trim();if(!n){document.getElementById('ok').textContent='Give the agent a name.';return;}const ok=await postJson({profile:n});document.getElementById('ok').textContent=ok?'Saved agent: '+n:'Error saving';if(ok)await refresh();} if(t.id==='puse'){const n=document.getElementById('pname').value.trim();const ok=await postJson({use:n});document.getElementById('ok').textContent=ok?'Loaded agent: '+n:'Error loading';await refresh();}});
+const qf=document.getElementById('flg-llm7');if(qf)qf.onchange=async()=>{await postJson({set:{llm7:qf.checked?'1':'0'}});await refresh();};
+const qk=document.getElementById('flg-kilo');if(qk)qk.onchange=async()=>{await postJson({set:{kilo:qk.checked?'1':'0'}});await refresh();};
+refresh();setInterval(refresh,10000);
+</script></body></html>`; }
+
 function tokenOk(req, clients){
   if (clients.size === 0) return true;
   const h = req.headers.authorization;
@@ -315,7 +344,7 @@ export function createGateway(env, request = fetch) {
       }
       if (url.pathname === '/config') {
         if (!tokenOk(req,clients)) return fail(res,401,'Wrong Agent7XP token.');
-        if (req.method === 'GET') { try{ let html = readUiHtml(); const sn = snapshotOf(env); html = html.replace('__PROV__', JSON.stringify(sn.providers)).replace('__CHAIN__', JSON.stringify(sn.chain)).replace('__FLAGS__', JSON.stringify(sn.flags)).replace('__PROF__', JSON.stringify({names: sn.profiles, active: sn.activeProfile})).replace('__ORDER__', JSON.stringify(sn.order)); res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(html); }catch(e){ console.error('[ui]', e.message); res.writeHead(500,{'content-type':'text/plain'}); return res.end('ui load error'); } }
+        if (req.method === 'GET') { try{ let html = readUiHtml() || fallbackHtml(); const sn = snapshotOf(env); html = html.replace('__Q__', '').replace('__PROV__', JSON.stringify(sn.providers)).replace('__CHAIN__', JSON.stringify(sn.chain)).replace('__FLAGS__', JSON.stringify(sn.flags)).replace('__PROF__', JSON.stringify({names: sn.profiles, active: sn.activeProfile})).replace('__ORDER__', JSON.stringify(sn.order)); res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store'}); return res.end(html); }catch(e){ console.error('[ui]', e.message); res.writeHead(500,{'content-type':'text/plain'}); return res.end('ui load error'); } }
         if (req.method === 'POST') {
           let body = '';
           for await (const c of req){ body += c.toString(); if (body.length>8192) break; }
