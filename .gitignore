@@ -89,3 +89,8 @@ railway_smoke.js
 pg_live*.html
 railway_agent_smoke.js
 
+loc_*.html
+ru_check.html
+verify_ru.js
+railway_agent_smoke.js
+
