@@ -6,8 +6,11 @@ import { join } from 'node:path';
 import { createGateway } from './server.mjs';
 
 const token = 'client-test-only-000000000000000000';
-const env = { AGENT_TOKENS: token, SURPLUS_KEY: 'test-s', ANYMODEL_KEY: 'test-a',
-  ENABLE_LLM7: '1', ENABLE_KILO: '1' };
+process.env.SURPLUS_KEY = process.env.SURPLUS_KEY || 'test-s';
+process.env.ANYMODEL_KEY = process.env.ANYMODEL_KEY || 'test-a';
+process.env.ENABLE_LLM7 = process.env.ENABLE_LLM7 || '1';
+process.env.ENABLE_KILO = process.env.ENABLE_KILO || '1';
+const env = { AGENT_TOKENS: token, SURPLUS_KEY: 'test-s', ANYMODEL_KEY: 'test-a', ENABLE_LLM7: '1', ENABLE_KILO: '1' };
 const payload = { model: 'agent-fast', messages: [{role:'user', content:'ping'}] };
 async function setup(t, respond, config = env) {
   const calls = [];
@@ -155,7 +158,7 @@ test('assistant executes actions and never exposes saved secrets', async t => {
   const base = `http://127.0.0.1:${server.address().port}`;
   const response = await fetch(base + '/config/assistant', {
     method:'POST', headers:{'content-type':'application/json'},
-    body:JSON.stringify({messages:[{role:'user', content:'Настрой Германию'}]})
+    body:JSON.stringify({messages:[{role:'user', content:'Установи прокси http://user-{country}:secret@proxy.example:8080 Германия'}]})
   });
   const result = await response.json();
   assert.equal(response.status, 200);
@@ -169,7 +172,45 @@ test('assistant executes actions and never exposes saved secrets', async t => {
   const file = JSON.parse(readFileSync(orderPath, 'utf8'));
   assert.equal(file.proxy.country, 'DE');
   assert.match(file.proxy.url, /secret/);
-  assert.equal(calls[0].body.messages[0].role, 'system');
+  assert.equal(calls.length, 0, 'URL from message must be applied deterministically, not by the model');
+});
+test('assistant asks for a proxy URL instead of looping when none is configured', async t => {
+  const orderPath = tempStore(t, ['surplus']);
+  const calls = [];
+  const server = createGateway(process.env, async (url, opts) => { calls.push(url); return Response.json({choices:[{message:{content:'ok'}}]}); });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const response = await fetch(base + '/config/assistant', {
+    method:'POST', headers:{'content-type':'application/json', authorization: `Bearer ${token}`},
+    body:JSON.stringify({messages:[{role:'user', content:'Настрой Германию'}]})
+  });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.action, 'set_proxy');
+  assert.match(result.reply, /пришли один URL вида/i);
+  assert.equal(result.error, undefined, JSON.stringify(result));
+  assert.equal(calls.length, 0, 'no proxy URL — the assistant must answer itself, not call the model');
+  const file = JSON.parse(readFileSync(orderPath, 'utf8'));
+  assert.equal(file.proxy.country, '');
+  assert.equal(file.proxy.url, '');
+});
+test('assistant names the model it answers through', async t => {
+  tempStore(t, ['surplus']);
+  const calls = [];
+  const server = createGateway(process.env, async () => { calls.push(1); return Response.json({choices:[{message:{content:'ok'}}]}); });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const response = await fetch(base + '/config/assistant', {
+    method:'POST', headers:{'content-type':'application/json', authorization:`Bearer ${token}`},
+    body:JSON.stringify({messages:[{role:'user', content:'Какая ты модель?'}]})
+  });
+  const result = await response.json();
+  assert.equal(result.action, 'status');
+  assert.match(result.reply, /Отвечаю через:/);
+  assert.doesNotMatch(result.reply, /секрет|sk-/i);
+  assert.equal(calls.length, 0, 'model info must not call the model');
 });
 test('assistant saves provider keys server-side without returning them', async t => {
   tempStore(t, ['surplus']);

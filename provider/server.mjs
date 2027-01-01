@@ -1053,6 +1053,8 @@ const ASSISTANT_SYSTEM = `Ты — встроенный ИИ-помощник Ag
 Не показывай секреты. Показывай только, что ключ задан.
 
 Если нужно выполнить действие, верни ТОЛЬКО один JSON-объект без markdown. Обычный текст верни, если действие не требуется.
+О себе отвечай коротко: ты встроенный помощник Agent7XP, отвечаешь через первого провайдера цепочки (имя и модель не секрет — скажи их из status).
+Когда пользователь просит прокси или смену страны, но не прислал адрес: не повторяй вопрос. Один раз объясни, что адрес прокси — внешний сервис и его нельзя придумать, приведи пример вида http://логин-{country}:пароль@host:port, и скажи, что остальные настройки (порядок, ключи, модели, Tokens for Good) работают без прокси. Не предлагай ручные формы.
 Доступные действия:
 {"action":"status"} — состояние сервера;
 {"action":"set_provider","id":"groq|surplus|any|gemini|gigachat|cloudru|deepseek|openrouter|zai|opencode|llm7|kilo|custom1|custom2|custom3","key":"...","url":"https://...","model":"...","clear":false} — сохранить ключ/URL/модель; для llm7/kilo пустой key включает анонимный режим. clear=true удаляет настройки провайдера;
@@ -1117,9 +1119,12 @@ function localAssistantAction(text){
   const raw = String(text || '').trim();
   if (!raw) return null;
   const lower = raw.toLowerCase();
+  const url = raw.match(/https?:\/\/\S+/i)?.[0].replace(/[),.;]+$/, '') || '';
   const providers = providersMentionedIn(raw);
   const tfg = /tokens?\s*for\s*good|\btfg\b/i.test(raw);
   const hasSecret = /https?:\/\/|\b(?:api[_\s-]?key|ключ|sk-[a-z0-9])/i.test(raw);
+  const country = assistantCountryIn(raw);
+  const proxyVerb = /смен|постав|переключ|выбер|настрой|подключ|выйди через|зайди через|из другой стран/i.test(raw);
 
   if (tfg) {
     if (/останови|стоп|выключи/i.test(raw)) return {action:'tfg_stop'};
@@ -1133,15 +1138,22 @@ function localAssistantAction(text){
   }
   if (/провер/i.test(raw) && /прокси|стран/i.test(raw)) return {action:'check_proxy'};
   if (/удали|отключи|убери|без/i.test(raw) && /прокси/i.test(raw)) return {action:'clear_proxy'};
-  if (/прокси/i.test(raw) && /смени|поставь|переключи|выбери|используй|настрой|подключи/i.test(raw)) {
-    const url = raw.match(/https?:\/\/\S+/i)?.[0].replace(/[),.;]+$/, '') || '';
-    const country = assistantCountryIn(raw);
-    if (url || country) return {action:'set_proxy', ...(url ? {url} : {}), ...(country ? {country} : {})};
-  }
   if (!hasSecret && providers.length && /порядк|постав.*перв|первым|первой/i.test(raw)) {
     return {action:'set_order', order:providers};
   }
-  if (/^(?:покажи\s+|показать\s+)?(?:статус|состояние)(?:\s+сервера)?[.!?\s]*$/i.test(raw)) return {action:'status'};
+  const proxyWord = /прокси|смени страну|страну выхода|выйди через|зайди через|из другой стран/i.test(raw);
+  if (proxyWord || country || proxyVerb) {
+    if (url) return {action:'set_proxy', url, ...(country ? {country} : {})};
+    if (country) {
+      const currentUrl = proxySettings.url || (typeof process.env.PROXY_URL === 'string' ? process.env.PROXY_URL : '');
+      if (currentUrl && (currentUrl.includes('{country}') || currentUrl.includes('{COUNTRY}'))) return {action:'set_proxy', country};
+      return {action:'set_proxy', country, ask:true};
+    }
+    return {action:'set_proxy', ask:true};
+  }
+  if (/сам\s|сделай сам|ты (же )?должен|должен уметь|как ии|не давай/i.test(raw)) return proxySettings.url ? {action:'status'} : {action:'set_proxy', ask:true};
+  const askedModel = /как(ой|ая|ую|им)?\s*(?:ты\s+)?(модель|модел|ии|нейросет|версий|провайдер)|какая\s+(?:нейросеть|модель)|кто\s+ты|какой\s+ты|чем\s+ты\s+работаешь|какой\s+модель.?\s*отвечаешь/i.test(raw);
+  if (askedModel || /^(?:покажи\s+|показать\s+)?(?:статус|состояние)(?:\s+сервера)?[.!?\s]*$/i.test(raw)) return {action:'status'};
   if (/^(?:помощь|help|что ты умеешь)[.!?\s]*$/i.test(raw)) return {action:'help'};
   if (lower === 'статус') return {action:'status'};
   return null;
@@ -1162,8 +1174,10 @@ async function executeAssistantAction(env, request, action){
   if (name === 'status') {
     const s = assistantState(env);
     const active = s.providers.filter(p => p.active).map(p => p.name + ' (' + p.model + ')');
+    const model = chainOf(env)[0];
+    const modelLine = model ? 'Отвечаю через: ' + model.name + ' (' + model.model + ')' : 'Провайдеры не настроены.';
     return {
-      reply:'Активны: ' + (active.join(', ') || 'нет') + '.\nПервый маршрут: ' + (s.routes[0] ? s.routes[0].provider : 'не задан') + '.\nПрокси: ' + (s.proxy.configured ? (s.proxy.url + (s.proxy.country ? ', ' + s.proxy.country : '')) : 'не задан') + '.\nTokens for Good: ' + (s.tfg.running ? 'запущен' : 'остановлен') + (s.tfg.last ? '. ' + s.tfg.last : ''),
+      reply:modelLine + '\nАктивны: ' + (active.join(', ') || 'нет') + '.\nПервый маршрут: ' + (s.routes[0] ? s.routes[0].provider : 'не задан') + '.\nПрокси: ' + (s.proxy.configured ? (s.proxy.url + (s.proxy.country ? ', ' + s.proxy.country : '')) : 'не задан') + '.\nTokens for Good: ' + (s.tfg.running ? 'запущен' : 'остановлен') + (s.tfg.last ? '. ' + s.tfg.last : ''),
       state:s
     };
   }
@@ -1228,11 +1242,19 @@ async function executeAssistantAction(env, request, action){
     const raw = String(action.url || '').trim();
     const country = safeCountry(action.country);
     if (action.country && !country) return {reply:'Страна задаётся двумя буквами: US, DE, RU.', error:true};
+    if (action.ask === true) {
+      const example = 'http://логин-{country}:пароль@host:port';
+      const envUrl = typeof env.PROXY_URL === 'string' ? env.PROXY_URL : '';
+      const have = proxySettings.url || envUrl;
+      return {reply:'Для смены страны нужен внешний адрес HTTP(S)-прокси — придумать его я не могу, это чужой сервис. Пришли один URL вида ' + example + ' и страну (US, DE, RU…), я сразу настрою.' + (have ? ' Текущий адрес уже задан.' : ' Адрес не обязателен для остальных настроек: порядок, ключи, модели и Tokens for Good работают без прокси.'), state:assistantState(env)};
+    }
     if (!raw && action.country) {
-      if (!proxySettings.url) return {reply:'Сначала задай адрес HTTP(S)-прокси, потом можно будет менять страну.'};
-      if (!proxySettings.url.includes('{country}') && !proxySettings.url.includes('{COUNTRY}')) {
+      const currentUrl = proxySettings.url || (typeof env.PROXY_URL === 'string' ? env.PROXY_URL : '');
+      if (!currentUrl) return {reply:'Сначала задай адрес HTTP(S)-прокси, потом можно будет менять страну.', error:true};
+      if (!currentUrl.includes('{country}') && !currentUrl.includes('{COUNTRY}')) {
         return {reply:'Этот прокси без переменной {country}: для смены страны пришли новый URL с {country}.', error:true};
       }
+      proxySettings.url = currentUrl;
       proxySettings.country = country;
       proxyAgents.clear();
       saveOrderFile();
