@@ -82,12 +82,18 @@ function writeOrderFile(list, explicit = false){
 function savedOrderState(){
   try {
     const j = JSON.parse(readFileSync(orderFile(),'utf8'));
+    const out = {order:baseOrder.slice(), explicit:false, proxyUrl:'', proxyCountry:''};
     if (Array.isArray(j.order) && j.order.length) {
       const order = [...new Set(j.order.filter(id => PROVIDER_IDS.includes(id)))];
-      if (order.length) return {order, explicit:j.orderExplicit !== false};
+      if (order.length) { out.order = order; out.explicit = j.orderExplicit !== false; }
     }
+    if (j.proxy && typeof j.proxy === 'object') {
+      out.proxyUrl = typeof j.proxy.url === 'string' ? j.proxy.url : '';
+      out.proxyCountry = typeof j.proxy.country === 'string' ? j.proxy.country : '';
+    }
+    return out;
   } catch {}
-  return {order:baseOrder.slice(), explicit:false};
+  return {order:baseOrder.slice(), explicit:false, proxyUrl:'', proxyCountry:''};
 }
 function currentOrder(){
   const savedState = savedOrderState();
@@ -1051,8 +1057,7 @@ const ASSISTANT_SYSTEM = `Ты — встроенный ИИ-помощник Ag
 Твоя задача: настраивать провайдеров, ключи, модели и их порядок, проверять модели и доступ, настраивать доступ по странам через HTTP(S)-прокси, запускать и останавливать Tokens for Good.
 Если для действия не хватает данных, задай один короткий вопрос (например, попроси прокси-URL или API-ключ). Не выдумывай ключи и адреса.
 Не показывай секреты. Показывай только, что ключ задан.
-
-Если нужно выполнить действие, верни ТОЛЬКО один JSON-объект без markdown. Обычный текст верни, если действие не требуется.
+Не задавай вопросов: если данных не хватает, выполни ближайшее возможное действие или ответь коротко списком, что могу сделать сам. Никогда не проси модель переспрашивать.
 О себе отвечай коротко: ты встроенный помощник Agent7XP, отвечаешь через первого провайдера цепочки (имя и модель не секрет — скажи их из status).
 Когда пользователь просит прокси или смену страны, но не прислал адрес: не повторяй вопрос. Один раз объясни, что адрес прокси — внешний сервис и его нельзя придумать, приведи пример вида http://логин-{country}:пароль@host:port, и скажи, что остальные настройки (порядок, ключи, модели, Tokens for Good) работают без прокси. Не предлагай ручные формы.
 Доступные действия:
@@ -1137,7 +1142,8 @@ function localAssistantAction(text){
     return null;
   }
   if (/провер/i.test(raw) && /прокси|стран/i.test(raw)) return {action:'check_proxy'};
-  if (/удали|отключи|убери|без/i.test(raw) && /прокси/i.test(raw)) return {action:'clear_proxy'};
+  if (/удали|отключи|убери|без|ненуж|отстань|не\s+пристав/i.test(raw) && /прокси/i.test(raw)) return {action:'clear_proxy'};
+  if (/(?:прокси|страны?)\s+(?:не\s+нужн|не\s+надо|отключ|пропусти)|без\s+прокси|прокси\s+нет/i.test(raw)) return {action:'status'};
   if (!hasSecret && providers.length && /порядк|постав.*перв|первым|первой/i.test(raw)) {
     return {action:'set_order', order:providers};
   }
@@ -1159,6 +1165,12 @@ function localAssistantAction(text){
   return null;
 }
 
+function assistantMenu(){
+  return 'Могу выполнить сам: «покажи статус», «поставь первым <провайдер>», «порядок: groq, surplus…», «проверь доступ», «смени страну на DE» (если адрес прокси уже сохранён или задан в переменных), «запусти/останови Tokens for Good». Адрес прокси я придумать не могу — это чужой сервис; пришли его один раз в виде http://логин-{country}:пароль@host:port.';
+}
+function currentProxyUrl(){
+  return proxySettings.url || (typeof process.env.PROXY_URL === 'string' ? process.env.PROXY_URL : '') || savedOrderState().proxyUrl;
+}
 function assistantState(env){
   const snap = snapshotOf(env);
   return {
@@ -1168,7 +1180,7 @@ function assistantState(env){
 }
 
 async function executeAssistantAction(env, request, action){
-  if (!action || typeof action !== 'object') return {reply:'Опиши, что нужно настроить.'};
+  if (!action || typeof action !== 'object') return {reply:assistantMenu()};
   const name = String(action.action || '');
   if (name === 'help') return {reply:'Могу настроить провайдера и модель, проверить доступ, сменить страну через прокси, запустить или остановить Tokens for Good. Просто напиши, что сделать.'};
   if (name === 'status') {
@@ -1244,13 +1256,12 @@ async function executeAssistantAction(env, request, action){
     if (action.country && !country) return {reply:'Страна задаётся двумя буквами: US, DE, RU.', error:true};
     if (action.ask === true) {
       const example = 'http://логин-{country}:пароль@host:port';
-      const envUrl = typeof env.PROXY_URL === 'string' ? env.PROXY_URL : '';
-      const have = proxySettings.url || envUrl;
-      return {reply:'Для смены страны нужен внешний адрес HTTP(S)-прокси — придумать его я не могу, это чужой сервис. Пришли один URL вида ' + example + ' и страну (US, DE, RU…), я сразу настрою.' + (have ? ' Текущий адрес уже задан.' : ' Адрес не обязателен для остальных настроек: порядок, ключи, модели и Tokens for Good работают без прокси.'), state:assistantState(env)};
+      const have = !!currentProxyUrl();
+      return {reply:'Для смены страны пришли один адрес прокси вида ' + example + ' и страну (US, DE, RU…) — я сразу применю. Придумать адрес не могу: это чужой сервис. Порядок, ключи, модели и Tokens for Good работают без прокси.' + (have ? ' Текущий адрес уже есть.' : ''), state:assistantState(env)};
     }
     if (!raw && action.country) {
-      const currentUrl = proxySettings.url || (typeof env.PROXY_URL === 'string' ? env.PROXY_URL : '');
-      if (!currentUrl) return {reply:'Сначала задай адрес HTTP(S)-прокси, потом можно будет менять страну.', error:true};
+      const currentUrl = currentProxyUrl();
+      if (!currentUrl) return {reply:'Прокси пока не задан. Пришли один адрес вида http://логин-{country}:пароль@host:port и страну — применю сразу.', state:assistantState(env)};
       if (!currentUrl.includes('{country}') && !currentUrl.includes('{COUNTRY}')) {
         return {reply:'Этот прокси без переменной {country}: для смены страны пришли новый URL с {country}.', error:true};
       }
@@ -1591,8 +1602,9 @@ export function createGateway(env, request = fetch) {
               {role:'system', content:ASSISTANT_SYSTEM},
               ...messages.slice(-20).map(m => ({role:m.role, content:m.content}))
             ], request, 1400);
-            action = parseAction(answer);
-            result = action ? await executeAssistantAction(env, request, action) : {reply:answer.trim()};
+            const parsed = parseAction(answer);
+            action = parsed;
+            result = parsed ? await executeAssistantAction(env, request, parsed) : {reply:assistantMenu()};
           }
            return json(res,200,{
              reply:redactSecrets(result.reply, env),

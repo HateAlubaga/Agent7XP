@@ -188,7 +188,7 @@ test('assistant asks for a proxy URL instead of looping when none is configured'
   const result = await response.json();
   assert.equal(response.status, 200);
   assert.equal(result.action, 'set_proxy');
-  assert.match(result.reply, /пришли один URL вида/i);
+  assert.match(result.reply, /пришли один/i);
   assert.equal(result.error, undefined, JSON.stringify(result));
   assert.equal(calls.length, 0, 'no proxy URL — the assistant must answer itself, not call the model');
   const file = JSON.parse(readFileSync(orderPath, 'utf8'));
